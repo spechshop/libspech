@@ -685,6 +685,7 @@ class MediaChannel
     public function start(): void
     {
         Coroutine::create(function () {
+            $idleWake = null;
             try {
                 $this->active = true;
 
@@ -706,6 +707,28 @@ class MediaChannel
 
                 $lastPacketTime = microtime(true);
                 $lastDebug = $lastPacketTime;
+                $idleExpired = false;
+                $watchedTimeout = $this->connectTimeout;
+                if ($this->receiveOnlyMode) {
+                    // One inactivity deadline for the stream. Creating/canceling
+                    // a socket timeout on every RTP packet adds timer work even
+                    // when the connection is continuously receiving audio.
+                    $idleWake = new \Swoole\Coroutine\Channel(1);
+                    Coroutine::create(function () use ($idleWake, &$lastPacketTime, &$idleExpired): void {
+                        while ($this->active) {
+                            $remaining = $this->connectTimeout - (microtime(true) - $lastPacketTime);
+                            if ($remaining <= 0) {
+                                $idleExpired = true;
+                                $this->socket->cancel(SWOOLE_EVENT_READ);
+                                return;
+                            }
+                            $idleWake->pop(max(0.001, $remaining));
+                            if ($idleWake->errCode !== SWOOLE_CHANNEL_TIMEOUT) {
+                                return;
+                            }
+                        }
+                    });
+                }
 
                 while (true) {
                     if (!$this->active) {
@@ -732,24 +755,34 @@ class MediaChannel
                         return;
                     }
                     $peer = ['address' => '0.0.0.0', 'port' => 0];
-                    // Sleep until existing maintenance is due; close() cancels the read.
-                    $now = microtime(true);
-                    $receiveTimeout = max(0.001, $this->connectTimeout - ($now - $lastPacketTime));
-                    if (!$this->receiveOnlyMode && $this->members !== [] && $this->settings['sendSilenceProbeToMembers']) {
-                        $receiveTimeout = min($receiveTimeout, max(0.001,
-                            $this->silenceProbeInterval - ($now - max($lastPacketTime, $this->lastSilenceProbeAt))));
-                    }
-                    if ($nativeBuffer !== null) {
-                        $bytes = $this->socket->recvfromInto($nativeBuffer, $peer, $receiveTimeout);
-                        $packetLength = $bytes === false ? 0 : $bytes;
-                        $packet = $packetLength > 0;
-                        // recvfrom's falsey string "0" also follows the idle path.
-                        if ($packetLength === 1 && \psampler_binary_slice($nativeBuffer, 0, 1) === '0') {
-                            $packet = false;
+                    // A receive-only stream uses its shared inactivity watchdog.
+                    $receiveTimeout = -1;
+                    if ($idleWake === null || !$this->receiveOnlyMode
+                        || $this->connectTimeout !== $watchedTimeout) {
+                        $now = microtime(true);
+                        $receiveTimeout = max(0.001, $this->connectTimeout - ($now - $lastPacketTime));
+                        if (!$this->receiveOnlyMode && $this->members !== [] && $this->settings['sendSilenceProbeToMembers']) {
+                            $receiveTimeout = min($receiveTimeout, max(0.001,
+                                $this->silenceProbeInterval - ($now - max($lastPacketTime, $this->lastSilenceProbeAt))));
                         }
+                    }
+                    if ($idleExpired) {
+                        $bytes = false;
+                        $packet = false;
+                        $packetLength = 0;
                     } else {
-                        $packet = $this->socket->recvfrom($peer, $receiveTimeout);
-                        $packetLength = $packet === false ? 0 : strlen($packet);
+                        if ($nativeBuffer !== null) {
+                            $bytes = $this->socket->recvfromInto($nativeBuffer, $peer, $receiveTimeout);
+                            $packetLength = $bytes === false ? 0 : $bytes;
+                            $packet = $packetLength > 0;
+                            // recvfrom's falsey string "0" also follows the idle path.
+                            if ($packetLength === 1 && \psampler_binary_slice($nativeBuffer, 0, 1) === '0') {
+                                $packet = false;
+                            }
+                        } else {
+                            $packet = $this->socket->recvfrom($peer, $receiveTimeout);
+                            $packetLength = $packet === false ? 0 : strlen($packet);
+                        }
                     }
                     $currentTime = microtime(true);
 
@@ -759,7 +792,7 @@ class MediaChannel
                         $elapsed = $now - $lastPacketTime;
 
 
-                        $errCode = (int)($this->socket->errCode ?? 0);
+                        $errCode = $idleExpired ? 0 : (int)($this->socket->errCode ?? 0);
                         if ($nativeBuffer !== null && ($bytes === 0
                             || ($bytes === false && defined('SOCKET_EMSGSIZE') && $errCode === SOCKET_EMSGSIZE))) {
                             // Empty/oversized datagrams are not fatal and do not
@@ -1136,6 +1169,7 @@ class MediaChannel
                     }
                 }
             } finally {
+                $idleWake?->close();
                 $this->active = false;
                 foreach ($this->members as $member) {
                     $member['relayWake']->close();

@@ -222,7 +222,7 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
     echo "PASS ptime change preserves converter history and buffered samples\n";
 }
 
-// Async lookahead queued under the old ptime is restored as raw PCM before repacketization.
+// Coroutine playback preserves FIR history when ptime changes.
 {
     \Co\run(function (): void {
         $sourceRate = 48000;
@@ -244,7 +244,7 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
             $playback->close();
         }
     });
-    echo "PASS async ptime change preserves queued lookahead PCM\n";
+    echo "PASS coroutine ptime change preserves PCM continuity\n";
 }
 
 // A loop keeps one filter stream alive across the file boundary.
@@ -278,7 +278,7 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
     echo "PASS interruption discards lookahead without tail output\n";
 }
 
-// Exercise the bounded coroutine producer/consumer path used during RTP playback.
+// Exercise consumption from the coroutine used during RTP playback.
 {
     $received = 0;
     \Co\run(function () use (&$received): void {
@@ -299,7 +299,7 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
         }
     });
     playbackCheck($received === 20, 'Coroutine playback did not consume all complete RTP frames');
-    echo "PASS coroutine producer yields bounded complete RTP frames\n";
+    echo "PASS coroutine playback emits complete RTP frames\n";
 }
 
 // A short final source block is zero-padded once and still produces complete RTP frames.
@@ -342,4 +342,89 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
     playbackCheck($maxCapacity <= 4096, 'Small-frame converted buffer grew without bound');
     $playback->close();
     echo "PASS 3000 playback RTP frames keep output buffer bounded\n";
+}
+
+// Stateless payloads are encoded once even beyond the former 256-frame limit.
+{
+    require_once __DIR__ . '/plugins/Utils/cache/cache.php';
+    require_once __DIR__ . '/plugins/Utils/audio/AudioCache.php';
+    $context = playbackContext(8000, 1, 8000, 1, 20, true);
+    $context['sharing'] = true;
+    $pcm = str_repeat(pack('v', 4200), 160 * 300 - 7);
+    $calls = 0;
+    $prepare = static function (string $frame) use (&$calls): string {
+        ++$calls;
+        return encodePcmToPcma($frame);
+    };
+    $context['codec'] = 'PCMA';
+    $info = ['rate' => 8000, 'numChannels' => 1, 'bitDepth' => 16];
+    $playback = new AudioFilePlayback($pcm, $info, 'cache-regression-300', $prepare);
+    $first = collectPlayback($playback, $context, 300);
+    $second = collectPlayback($playback, $context, 300);
+    playbackCheck($first === $second && $calls === 300, 'Loop re-encoded stateless frames or changed final padding');
+    playbackCheck($playback->nextPayload($context, static fn(): bool => false) === null,
+        'Cached playback bypassed the consumption guard');
+    playbackCheck($playback->nextPayload($context) === $first[0] && $calls === 300,
+        'Cached pause lost or re-encoded its pending packet');
+    $playback->close();
+    $shared = new AudioFilePlayback($pcm, $info, 'cache-regression-300', $prepare);
+    $context['endpoint'] = 'another-peer';
+    playbackCheck(collectPlayback($shared, $context, 300) === $first && $calls === 300,
+        'Second endpoint did not reuse the complete encoded file');
+    $shared->close();
+    $context['sharing'] = false;
+    $private = new AudioFilePlayback($pcm, $info, 'cache-regression-300', $prepare);
+    playbackCheck($private->nextPayload($context) === $first[0] && $calls === 301,
+        'Disabled sharing unexpectedly reused another session cache');
+    $context['ptime'] = 40;
+    $context['chunkSize'] = 640;
+    playbackCheck(strlen((string)$private->nextPayload($context)) === 320 && $calls === 302,
+        'ptime change reused an obsolete encoded frame');
+    $private->close();
+    echo "PASS bounded stateless cache, cross-peer sharing, opt-out and ptime invalidation\n";
+}
+
+// Exceeding the byte budget disables caching while preserving packet output.
+{
+    $context = playbackContext(8000, 1, 8000, 1, 20, true);
+    $calls = 0;
+    $playback = new AudioFilePlayback(str_repeat("\x01", 640),
+        ['rate' => 8000, 'numChannels' => 1, 'bitDepth' => 16], 'cache-byte-limit',
+        static function () use (&$calls): string { ++$calls; return str_repeat('x', 600000); });
+    for ($i = 0; $i < 6; $i++) {
+        playbackCheck(strlen((string)$playback->nextPayload($context)) === 600000, 'Cache limit interrupted output');
+    }
+    $frames = new ReflectionProperty(AudioFilePlayback::class, 'frames');
+    playbackCheck($frames->getValue($playback) === [] && $calls === 6, 'Oversized cache was retained');
+    $playback->close();
+    echo "PASS encoded cache byte budget preserves playback\n";
+}
+
+// Predictive encoders advance only on consumption and retain history over loops.
+foreach (['G729', 'GSM', 'OPUS'] as $codec) {
+    $rate = $codec === 'OPUS' ? 48000 : 8000;
+    $encoder = match ($codec) {
+        'G729' => new bcg729Channel(),
+        'GSM' => new gsmChannel(),
+        'OPUS' => new opusChannel(48000, 1),
+    };
+    if ($codec === 'OPUS') {
+        $encoder->setVBR(true);
+    }
+    $chunkSize = intdiv($rate, 50) * 2;
+    $pcm = str_repeat(pack('v', 4200), intdiv($rate, 5)); // ten frames per loop
+    $context = playbackContext($rate, 1, $rate, 1, 20, true);
+    $context['codec'] = $codec;
+    $playback = new AudioFilePlayback($pcm,
+        ['rate' => $rate, 'numChannels' => 1, 'bitDepth' => 16], 'encoder-' . $codec,
+        static fn(string $frame): string => $frame);
+    playbackCheck($playback->nextPayload($context, static fn(): bool => false) === null,
+        "$codec consumed a paused frame");
+    for ($i = 0; $i < 35; $i++) {
+        $reference = $encoder->encode(substr($pcm, ($i % 10) * $chunkSize, $chunkSize));
+        playbackCheck($playback->nextPayload($context) === $reference,
+            "$codec changed encoder history or re-used an old encoded packet at $i");
+    }
+    $playback->close();
+    echo "PASS $codec encoder state survives pause and repeated loops\n";
 }

@@ -87,6 +87,18 @@ class rtpc
             throw new \ValueError('Packet length must be greater than or equal to 0');
         }
         $packet = new self(null);
+        if (function_exists('psampler_rtp_parse')) {
+            // Hydrate header fields and owned payload in one native call.
+            // Non-strict mode preserves the public parser's permissive fields;
+            // media admission still validates version and padding separately.
+            $packet->originalHeader = \psampler_rtp_parse($source, $packetLength, $packet, false);
+            if ($packet->originalHeader !== null) {
+                $packet->originalPayload = $packet->payloadRaw;
+                $packet->complete = true;
+                unset($packet->rawPacket);
+            }
+            return $packet;
+        }
         // Preserve the string constructor's defaults, including rawPacket=''.
         if ($packetLength < 12) {
             return $packet;

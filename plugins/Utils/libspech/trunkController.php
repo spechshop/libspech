@@ -98,6 +98,8 @@ class trunkController
     public array $dtmfList = [];
     public int $lastTime = 0;
     public bool $receiveBye = false;
+    /** @var array<int,\Swoole\Coroutine\Channel> */
+    private array $callEndWaiters = [];
     public bool $preserveSockets = false;
 
     public $headers200;
@@ -169,7 +171,11 @@ class trunkController
     public $onRingingCallback;
     public $socketInUse;
     public $waitingEnd = 0;
-    private $audioFileHandle;
+    private array $audioPlaybackInfo = [];
+    private int $audioPlaybackChunkSize = 0;
+    private int $audioPlaybackPacketTime = 0;
+    private array $audioPlaybackContext = [];
+    private string $audioPlaybackCodecName = '';
     private ?\libspech\Audio\AudioFilePlayback $audioPlayback = null;
     public int $speakStartThreshold = 2;
     public int $speakEndThreshold = 3;
@@ -252,7 +258,7 @@ class trunkController
         $this->onFailedCallback = null;
         $this->onAnswerCallback = null;
         $this->onRingingCallback = null;
-        $this->audioFileHandle = null;
+        $this->audioPlaybackContext = [];
         $this->cid = Coroutine::getCid();
         $this->onDtmfCallable = fn($digit) => $digit;
 
@@ -850,6 +856,7 @@ class trunkController
 
             if ($method === "BYE") {
                 $this->receiveBye = true;
+                $this->notifyCallEndWaiters();
                 $this->saveGlobalInfo('lastPeer', $peer);
                 $this->sendOkForRequest($receive, $peer);
                 if (is_callable($this->onHangupCallback)) {
@@ -968,6 +975,15 @@ class trunkController
     }
 
     public function call(string $to, $maxRings = 120): bool
+    {
+        try {
+            return $this->runOutgoingCall($to, $maxRings);
+        } finally {
+            $this->notifyCallEndWaiters();
+        }
+    }
+
+    private function runOutgoingCall(string $to, $maxRings): bool
     {
         $authSent = false;
         $firstPacketReceived = false;
@@ -1447,6 +1463,7 @@ class trunkController
             if ($receive["method"] === "NOTIFY" || $receive["method"] === "BYE") {
                 $this->callActive = false;
                 $this->receiveBye = true;
+                $this->notifyCallEndWaiters();
                 $this->unblockCoroutine();
 
                 if ($receive["method"] === "BYE") {
@@ -1474,6 +1491,7 @@ class trunkController
 
                 if ($cseq === 'BYE') {
                     $this->receiveBye = true;
+                    $this->notifyCallEndWaiters();
                     $this->callActive = false;
                     $this->unblockCoroutine();
 
@@ -1505,6 +1523,7 @@ class trunkController
 
             if ($receive['method'] === 'NOTIFY') {
                 $this->receiveBye = true;
+                $this->notifyCallEndWaiters();
 
                 if (is_callable($this->onHangupCallback)) {
                     go($this->onHangupCallback, $this);
@@ -1515,6 +1534,7 @@ class trunkController
         }
 
         $this->receiveBye = true;
+        $this->notifyCallEndWaiters();
 
         if (is_callable($this->onHangupCallback)) {
             go($this->onHangupCallback, $this);
@@ -1995,6 +2015,38 @@ class trunkController
         return sip::extractURI($line);
     }
 
+    /** Wait without polling. True means ended; false means the timeout expired. */
+    public function waitForEnd(float $timeout = -1): bool
+    {
+        if (!is_finite($timeout)) {
+            throw new \InvalidArgumentException('Call wait timeout must be finite');
+        }
+        if ($this->receiveBye || $this->byeSent || $this->closing || $this->error || !$this->callActive) {
+            return true;
+        }
+        if ($timeout === 0.0) {
+            return false;
+        }
+        $wake = new \Swoole\Coroutine\Channel(1);
+        $id = spl_object_id($wake);
+        $this->callEndWaiters[$id] = $wake;
+        try {
+            $wake->pop($timeout);
+            return $wake->errCode === SWOOLE_CHANNEL_CLOSED;
+        } finally {
+            unset($this->callEndWaiters[$id]);
+        }
+    }
+
+    private function notifyCallEndWaiters(): void
+    {
+        $waiters = $this->callEndWaiters;
+        $this->callEndWaiters = [];
+        foreach ($waiters as $wake) {
+            $wake->close();
+        }
+    }
+
     public function unblockCoroutine(): bool
     {
         return $this->receiveBye = false;
@@ -2313,7 +2365,7 @@ class trunkController
                 if ($hasPcmCallback) {
                     $frequencyPacket ??= $channel->getFrequencyFromPtCodec($rtpc->payloadType);
 
-                    ($this->onReceivePcmCallback)(...)(
+                    ($this->onReceivePcmCallback)(
                         $pcmData,
                         $peer,
                         $this,
@@ -2324,7 +2376,7 @@ class trunkController
 
             });
             $this->mediaChannel->onStart(function () {
-                if (!is_callable($this->audioFileHandle)) {
+                if ($this->audioPlayback === null) {
                     return;
                 }
 
@@ -2361,7 +2413,7 @@ class trunkController
 
                 $canSendAudio =
                     !$this->mediaChannel->dtmfInUse &&
-                    $this->audioFileHandle instanceof \Closure &&
+                    $this->audioPlayback !== null &&
                     !empty($this->audioRemoteIp) &&
                     !empty($this->audioRemotePort);
 
@@ -2374,10 +2426,7 @@ class trunkController
                     }
 
                     try {
-                        ($this->audioFileHandle)([
-                            'address' => $this->audioRemoteIp,
-                            'port' => $this->audioRemotePort,
-                        ], $this);
+                        $this->sendAudioFileFrame();
                     } catch (\Throwable $e) {
                         cli::pcl("[AUDIO-LOOP-ERROR] " . $e->getMessage(), 'red');
                         $this->stopAudioFile();
@@ -2891,6 +2940,7 @@ class trunkController
         $this->closing = true;
         $this->error = true;
         $this->receiveBye = true;
+        $this->notifyCallEndWaiters();
         $this->callActive = false;
         $this->blockSpeak = false;
         $this->stopAudioFile();
@@ -2985,6 +3035,7 @@ class trunkController
     {
         if ($this->byeSent) return;
         $this->byeSent = true;
+        $this->notifyCallEndWaiters();
         if (empty($this->headers200)) {
             return;
         }
@@ -3646,8 +3697,8 @@ class trunkController
     {
         $this->audioPlayback?->close();
         $this->audioPlayback = null;
-        $this->registerAudioEvent(static function () {
-        });
+        $this->audioPlaybackContext = [];
+        $this->audioPlaybackInfo = [];
     }
 
 
@@ -3885,63 +3936,80 @@ class trunkController
         $chunkSize = \libspech\Sip\calculateChunkSize(
             $infoFile['rate'], $infoFile['numChannels'], $infoFile['bitDepth'], $this->packetTime
         );
-        $configuredPacketTime = $this->packetTime;
+        $this->audioPlaybackPacketTime = $this->packetTime;
+        $this->audioPlaybackChunkSize = $chunkSize;
+        $this->audioPlaybackInfo = $infoFile;
         $this->audioPlayback?->close();
         $playback = new \libspech\Audio\AudioFilePlayback(
             $audioData, $infoFile, $cacheKey,
-            fn(string $pcm, array $info, array $context): string => $this->prepareAudioFileFrame($pcm, $info, $context)
+            $this->prepareAudioFileFrame(...)
         );
         $this->audioPlayback = $playback;
-        $canConsume = function (array $context, \libspech\Audio\AudioFilePlayback $source): bool {
-            $member = $this->mediaChannel->members[$context['endpoint']] ?? [];
-            return $this->audioPlayback === $source && $this->callActive && $this->mediaChannel->active
-                && !$this->mediaChannel->dtmfInUse && $this->packetTime === $context['ptime']
-                && strtoupper($this->codecName) === $context['codec'] && $this->frequencyCall === $context['frequency']
-                && (int)($member['channels'] ?? 1) === $context['channels']
-                && ($member['config'] ?? []) === $context['config'] && $this->resampleMode === $context['resampleMode']
-                && $this->loopAudioFile === $context['loop'] && $this->audioMemorySharingEnabled === $context['sharing'];
-        };
-        $this->registerAudioEvent(function ($peer, trunkController $phone) use ($playback, $canConsume, $infoFile, &$chunkSize, &$configuredPacketTime) {
-            if (empty($this->callActive)) {
-                $this->stopAudioFile();
-                return;
-            }
-            if ($configuredPacketTime !== $phone->getPacketTime()) {
-                $configuredPacketTime = $phone->getPacketTime();
-                $chunkSize = \libspech\Sip\calculateChunkSize(
-                    $infoFile['rate'], $infoFile['numChannels'], $infoFile['bitDepth'], $configuredPacketTime
-                );
-            }
-            $id = $peer['address'] . ':' . $peer['port'];
-            $member = $this->mediaChannel->members[$id] ?? null;
-            if (!(($member['rtpChannel'] ?? null) instanceof rtpChannel)) {
-                return;
-            }
-            $context = [
-                'endpoint' => $id,
-                'codec' => strtoupper($phone->codecName),
-                'frequency' => $phone->frequencyCall,
-                'channels' => (int)($member['channels'] ?? 1),
-                'chunkSize' => $chunkSize,
-                'ptime' => $configuredPacketTime,
-                'config' => $member['config'] ?? [],
-                'resampleMode' => $phone->resampleMode,
-                'sharing' => $phone->audioMemorySharingEnabled,
-                'loop' => $phone->loopAudioFile,
-            ];
-            $payload = $playback->nextPayload($context, $canConsume);
-            // pop() can yield during startup/underflow. Do not emit stale media
-            // after teardown, DTMF, replacement or reconfiguration during that wait.
-            if ($payload === null || !$this->mediaChannel->active || !$this->callActive
-                || $this->audioPlayback !== $playback || $this->mediaChannel->dtmfInUse) {
-                return;
-            }
-            $packet = $this->mediaChannel->members[$id]['rtpChannel']->buildAudioPacket($payload);
-            $this->mediaChannel->socket->sendto($peer['address'], $peer['port'], $packet);
-        });
+        $this->audioPlaybackContext = [];
     }
 
-    /** Conversion runs in the bounded preparer; encoder state stays at consumption. */
+    /** One direct call per packet; callbacks are allocated only at definition. */
+    private function sendAudioFileFrame(): void
+    {
+        $playback = $this->audioPlayback;
+        if ($playback === null) {
+            return;
+        }
+        $address = $this->audioRemoteIp;
+        $port = $this->audioRemotePort;
+        if (empty($this->callActive)) {
+            $this->stopAudioFile();
+            return;
+        }
+        if ($this->audioPlaybackPacketTime !== $this->getPacketTime()) {
+            $this->audioPlaybackPacketTime = $this->getPacketTime();
+            $this->audioPlaybackChunkSize = \libspech\Sip\calculateChunkSize(
+                $this->audioPlaybackInfo['rate'], $this->audioPlaybackInfo['numChannels'], $this->audioPlaybackInfo['bitDepth'], $this->audioPlaybackPacketTime
+            );
+        }
+        $id = $address . ':' . $port;
+        $member = $this->mediaChannel->members[$id] ?? null;
+        if (!(($member['rtpChannel'] ?? null) instanceof rtpChannel)) {
+            return;
+        }
+        $context = $this->audioPlaybackContext;
+        if ($context === [] || $context['endpoint'] !== $id
+            || $this->audioPlaybackCodecName !== $this->codecName
+            || $context['frequency'] !== $this->frequencyCall
+            || $context['channels'] !== (int)($member['channels'] ?? 1)
+            || $context['ptime'] !== $this->audioPlaybackPacketTime
+            || $context['config'] !== ($member['config'] ?? [])
+            || $context['resampleMode'] !== $this->resampleMode
+            || $context['sharing'] !== $this->audioMemorySharingEnabled
+            || $context['loop'] !== $this->loopAudioFile) {
+            $this->audioPlaybackCodecName = $this->codecName;
+            $context = [
+                'endpoint' => $id,
+                'codec' => strtoupper($this->codecName),
+                'frequency' => $this->frequencyCall,
+                'channels' => (int)($member['channels'] ?? 1),
+                'chunkSize' => $this->audioPlaybackChunkSize,
+                'ptime' => $this->audioPlaybackPacketTime,
+                'config' => $member['config'] ?? [],
+                'resampleMode' => $this->resampleMode,
+                'sharing' => $this->audioMemorySharingEnabled,
+                'loop' => $this->loopAudioFile,
+            ];
+            $this->audioPlaybackContext = $context;
+        }
+        // Native frame preparation/cache access does not yield. The playback
+        // API still supports a consumption guard for custom yielding preparers.
+        $payload = $playback->nextPayload($context);
+        // Keep teardown/replacement checks next to UDP emission.
+        if ($payload === null || !$this->mediaChannel->active || !$this->callActive
+            || $this->audioPlayback !== $playback || $this->mediaChannel->dtmfInUse) {
+            return;
+        }
+        $packet = $this->mediaChannel->members[$id]['rtpChannel']->buildAudioPacket($payload);
+        $this->mediaChannel->socket->sendto($address, $port, $packet);
+    }
+
+    /** Convert one frame on demand; cached payloads bypass this method. */
     private function prepareAudioFileFrame(string $pcm, array $info, array $context): string
     {
         $codec = $context['codec'];
@@ -4013,10 +4081,5 @@ class trunkController
     {
         $fakeData = str_repeat(chr(0), $durationSec * 8000);
         file_put_contents($path, waveHead(strlen($fakeData), 8000, 1, 1) . $fakeData);
-    }
-
-    private function registerAudioEvent(Closure $param)
-    {
-        $this->audioFileHandle = $param;
     }
 }

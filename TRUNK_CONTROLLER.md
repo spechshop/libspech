@@ -762,7 +762,7 @@ $phone->call('5511999999999');
 - `ACK` de challenge `401/407` nao e igual ao `ACK` de `200 OK`; o arquivo trata esses casos separadamente.
 - `CANCEL` antes de `200 OK` pode cruzar com um `200 OK`; nesse caso o controller tenta enviar `BYE`.
 - `receiveMedia()` depende de SDP ja recebido para configurar IP, porta, codec e payload type.
-- `defineAudioFile()` usa codificacao lazy e cache por chunk; mudancas de codec ou canais invalidam o cache.
+- `defineAudioFile()` prepara os frames sob demanda, sem corrotina produtora, fila ou polling. Payloads sem resampling de PCMA, PCMU e L16 são reutilizados nos loops e, com compartilhamento habilitado, entre chamadas. O cache por arquivo/formato limita-se a 4096 frames e 1 MiB de payload; mudanças de codec, canais ou `ptime` invalidam o formato. Resampling e codecs com estado preservam seus históricos e continuam processando os frames consumidos.
 - `close()` limpa callbacks e buffers; nao chame esperando reutilizar o mesmo objeto para uma nova chamada completa.
 - Muitas propriedades sao publicas por compatibilidade; alteracoes externas podem quebrar o estado da chamada.
 - O controller assume ambiente com Swoole e extensoes/codecs disponiveis.
@@ -772,3 +772,11 @@ $phone->call('5511999999999');
 - `SIGNALING_ARRAYS.md`: detalha a estrutura dos arrays SIP usados por `modelInvite()`, `modelRegister()`, `ackModel()`, `getModelCancel()` e `transfer()`.
 - `README.md`: mostra o uso geral da biblioteca e o fluxo progressivo de chamada.
 - `EXTRA_AUDIO_TOOLS.md`: complementa recursos relacionados a audio, quando aplicavel.
+
+### `waitForEnd(float $timeout = -1): bool`
+
+Aguarda o encerramento de uma chamada ativa em uma corrotina, sem polling. Retorna `true` ao encerrar e `false` se o prazo expirar; um valor negativo aguarda indefinidamente. BYE local/remoto e `close()` liberam todos os consumidores pendentes. O timeout não encerra a chamada: use `if (!$phone->waitForEnd(30)) { $phone->bye(); }` para limitar sua duração. O helper legado `interruptibleSleep()` continua disponível para condições booleanas arbitrárias.
+
+No modo de recepção sem relay (`setReceiveOnlyMode(true)`), um único watchdog acompanha a inatividade do fluxo e cancela a leitura ao expirar. O tráfego RTP contínuo dispensa criar e cancelar um timer de leitura por pacote. Os modos de relay mantêm os prazos usados pelas sondagens de silêncio.
+
+Quando disponível, `rtpc::fromNativeBuffer()` usa `psampler_rtp_parse()` para preencher o cabeçalho e obter um payload próprio em uma chamada nativa. A validação de admissão, os snapshots e o caminho de compatibilidade PHP permanecem disponíveis.

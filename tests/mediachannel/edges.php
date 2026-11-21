@@ -153,5 +153,31 @@ Co\run(function (): void {
     Co::sleep(.5);
     check($timeouts === 1 && !$media->active, 'deadline timeout');
     $media->close();
+    // Receive-only uses one inactivity watchdog, including native reception.
+    // Audio refreshes the deadline; RTCP does not postpone audio inactivity.
+    foreach ([false, true] as $native) {
+        $socket = udp();
+        $sender = udp();
+        $media = new MediaChannel($socket, 'receive-only-idle');
+        $media->setNativeRtpReceive($native);
+        $media->setReceiveOnlyMode(true);
+        $media->connectTimeout = 1;
+        $timeouts = 0;
+        $media->packetOnTimeout(function () use (&$timeouts): void { $timeouts++; });
+        $port = $socket->getsockname()['port'];
+        $media->start();
+        for ($i = 0; $i < 3; $i++) {
+            $sender->sendto('127.0.0.1', $port, $header . $audio);
+            Co::sleep(.25);
+        }
+        Co::sleep(.35);
+        check($timeouts === 0 && $media->active, 'watchdog ignored the latest audio arrival');
+        $sender->sendto('127.0.0.1', $port, pack('CCnNN', 128, 200, 2, 0, 42));
+        Co::sleep(.55);
+        check($timeouts === 1 && !$media->active, 'receive-only audio timeout did not fire exactly once');
+        check($socket->isClosed(), 'watchdog did not close the owning receiver');
+        $media->close();
+        $sender->close();
+    }
     echo "edges: PASS\n";
 });

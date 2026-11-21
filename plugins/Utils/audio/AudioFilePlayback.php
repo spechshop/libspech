@@ -3,26 +3,24 @@
 namespace libspech\Audio;
 
 use Closure;
-use libspech\Cli\cli;
 use libspech\Rtp\PcmStreamConverter;
-use Swoole\Coroutine;
-use Swoole\Coroutine\Channel;
 use Throwable;
 
 /**
- * One bounded preparer per playback, never one coroutine per packet.
- *
- * Stateless codecs queue payloads. Stateful codecs queue converted PCM: their
- * encoder advances only when a frame is consumed. Thus an immediate ptime
- * change can discard lookahead without advancing the encoder over unsent audio.
+ * Prepare at consumption: native frame conversion needs no producer coroutine,
+ * channel or polling timer. Only stateless, unresampled payloads are cached;
+ * FIR history and predictive encoders remain continuous across file loops.
  */
 final class AudioFilePlayback
 {
-    private const LOOKAHEAD_FRAMES = 8;
-    private const CACHE_FRAMES = 256;
+    private const CACHE_FRAMES = 4096;
     private const CACHE_BYTES = 1_048_576;
 
-    private ?Channel $queue = null;
+    private bool $statefulConversion = false;
+    private array $targetInfo = [];
+    private bool $cacheable = false;
+    private int $cachedBytes = 0;
+    private ?string $cacheKey = null;
     private array $context = [];
     private array $frames = [];
     private ?array $pending = null;
@@ -57,10 +55,8 @@ final class AudioFilePlayback
             $this->generation++;
             $keepPcmConverter = $this->canKeepPcmConverter($context);
             if ($keepPcmConverter) {
-                $keepPcmConverter = $this->restoreQueuedPcm();
+                $keepPcmConverter = $this->restorePendingPcm();
             }
-            $this->queue?->close();
-            $this->queue = null;
             $this->frames = [];
             $this->pending = null;
             $this->silenceFrame = null;
@@ -81,33 +77,30 @@ final class AudioFilePlayback
                 $this->encoderContext = $encoderContext;
             }
             $this->context = $context;
+            $this->statefulConversion = $this->usesStatefulConversion($context);
+            [$targetRate, $targetChannels] = $this->targetFormat($context);
+            $this->targetInfo = array_replace($this->info, [
+                'rate' => $targetRate, 'numChannels' => $targetChannels, 'bitDepth' => 16,
+            ]);
+            $this->initializeCache($context);
         }
-        if ($this->queue === null && $this->frames === [] && Coroutine::getCid() >= 0) {
-            $this->startPreparer($context);
+        // The common cached send path allocates neither a PCM slice nor a
+        // temporary frame tuple and invokes no preparation callback.
+        if ($canConsume === null && $this->pending === null && $this->frames !== []) {
+            $length = strlen($this->audioData);
+            $position = $this->position >= $length && $context['loop'] ? 0 : $this->position;
+            $chunkSize = $context['chunkSize'];
+            if ($position < $length && $position % $chunkSize === 0
+                && isset($this->frames[$index = intdiv($position, $chunkSize)])) {
+                $this->position = min($length, $position + $chunkSize);
+                return $this->frames[$index];
+            }
         }
-        if ($this->frames !== [] && $this->queue !== null) {
-            // A complete bounded stateless cache needs neither a queue nor a
-            // producer wakeup on each subsequent packet (including loops).
-            $this->generation++;
-            $this->queue->close();
-            $this->queue = null;
-        }
-
         $generation = $this->generation;
-        if ($this->pending !== null) {
-            $frame = $this->pending;
-        } elseif ($this->queue !== null) {
-            $frame = $this->queue->pop();
-            if ($frame instanceof Throwable) {
-                $this->close();
-                throw $frame;
-            }
-            if ($frame === false || $this->closed || $generation !== $this->generation) {
-                return null;
-            }
-        } else {
-            // Preserve direct synchronous callback use outside Swoole::run().
-            $frame = $this->prepareAt($this->position, $context);
+        $frame = $this->pending ?? $this->prepareAt($this->position, $context);
+        // A user-supplied preparer can yield, replace or close this playback.
+        if ($this->closed || $generation !== $this->generation) {
+            return null;
         }
 
         if ($canConsume !== null && !$canConsume($context, $this)) {
@@ -118,12 +111,7 @@ final class AudioFilePlayback
 
         [$data, $nextPosition] = $frame;
         if ($frame[2] ?? false) {
-            [$targetRate, $targetChannels] = $this->targetFormat($context);
-            $targetInfo = $this->info;
-            $targetInfo['rate'] = $targetRate;
-            $targetInfo['numChannels'] = $targetChannels;
-            $targetInfo['bitDepth'] = 16;
-            $data = ($this->prepare)($data, $targetInfo, $context);
+            $data = ($this->prepare)($data, $this->targetInfo, $context);
             if (!is_string($data) || $data === '') {
                 throw new \RuntimeException('Audio file preparation returned an empty converted frame');
             }
@@ -145,82 +133,27 @@ final class AudioFilePlayback
         return $payload;
     }
 
-    private function startPreparer(array $context): void
+    private function initializeCache(array $context): void
     {
-        // Bound both frame count and approximate PCM/payload bytes. A single
-        // frame is the minimum allocation even for an unusually large ptime.
-        $frameBytes = max($context['chunkSize'], (int)ceil(48000 * $context['ptime'] / 1000) * $context['channels'] * 2);
-        $queueCapacity = $this->usesStatefulConversion($context)
-            ? 1
-            : max(1, min(self::LOOKAHEAD_FRAMES, intdiv(262144, max(1, $frameBytes))));
-        $queue = new Channel($queueCapacity);
-        $this->queue = $queue;
-        $generation = $this->generation;
-        $position = $this->position;
-        Coroutine::create(function () use ($queue, $generation, $context, $position): void {
-            try {
-                $cacheable = $this->encoder === null
-                    && !$this->usesStatefulConversion($context)
-                    && (int)ceil(strlen($this->audioData) / $context['chunkSize']) <= self::CACHE_FRAMES;
-                $cacheContext = $context;
-                unset($cacheContext['endpoint'], $cacheContext['loop'], $cacheContext['sharing']);
-                $key = $cacheable ? hash('sha256', $this->fileIdentity . serialize($cacheContext)) : null;
-                if ($key !== null && $context['sharing']) {
-                    try {
-                        $cached = AudioCache::getEncoded($key);
-                        if (!empty($cached['complete'])
-                            && ($position % $context['chunkSize'] === 0 || $position >= strlen($this->audioData))) {
-                            $this->frames = $cached['chunks'];
-                            AudioCache::touchEncoded($key);
-                        }
-                    } catch (Throwable) {
-                        // A cache failure must never interrupt media.
-                    }
-                }
-                $building = [];
-                $buildingBytes = 0;
-                $startPosition = $position;
-                while (!$this->closed && $generation === $this->generation) {
-                    if ($this->usesStatefulConversion($context) && $queue->length() > 0) {
-                        Coroutine::sleep(.001);
-                        continue;
-                    }
-                    $frame = $this->prepareAt($position, $context);
-                    if ($this->closed || $generation !== $this->generation) {
-                        return;
-                    }
-                    $index = intdiv($position, $context['chunkSize']);
-                    if ($key !== null && $this->frames === [] && $startPosition === 0) {
-                        $building[$index] = $frame[0];
-                        $buildingBytes += strlen($frame[0]);
-                        if ($buildingBytes > self::CACHE_BYTES) {
-                            $building = [];
-                            $key = null;
-                        } elseif ($position < strlen($this->audioData) && $frame[1] >= strlen($this->audioData)) {
-                            $this->frames = $building;
-                            if ($context['sharing']) {
-                                try {
-                                    AudioCache::setEncoded($key, ['chunks' => $building, 'complete' => true, 'frameCount' => count($building)]);
-                                } catch (Throwable) {
-                                }
-                            }
-                            $building = [];
-                        }
-                    }
-                    if (!$queue->push($frame)) {
-                        return;
-                    }
-                    $position = $frame[1];
-                    // Yield after each bounded piece of conversion. The full
-                    // queue blocks on push; there is no empty-queue polling.
-                    Coroutine::sleep(.001);
-                }
-            } catch (Throwable $error) {
-                if (!$this->closed && $generation === $this->generation) {
-                    $queue->push($error);
-                }
+        $this->cachedBytes = 0;
+        $this->cacheKey = null;
+        $this->cacheable = $this->encoder === null && !$this->statefulConversion
+            && (int)ceil(strlen($this->audioData) / $context['chunkSize']) <= self::CACHE_FRAMES;
+        if (!$this->cacheable || !$context['sharing']) {
+            return;
+        }
+        $cacheContext = $context;
+        unset($cacheContext['endpoint'], $cacheContext['loop'], $cacheContext['sharing']);
+        $this->cacheKey = hash('sha256', $this->fileIdentity . serialize($cacheContext));
+        try {
+            $cached = AudioCache::getEncoded($this->cacheKey);
+            if (!empty($cached['complete'])) {
+                $this->frames = $cached['chunks'];
+                AudioCache::touchEncoded($this->cacheKey);
             }
-        });
+        } catch (Throwable) {
+            // Cache availability must never interrupt media.
+        }
     }
 
     private function prepareAt(int $position, array $context): array
@@ -233,7 +166,7 @@ final class AudioFilePlayback
         if ($position >= $length && $this->silenceFrame !== null) {
             return [$this->silenceFrame, $length];
         }
-        if ($this->usesStatefulConversion($context)) {
+        if ($this->statefulConversion) {
             return $this->prepareConvertedAt($position, $context);
         }
         $aligned = ($position % $chunkSize) === 0;
@@ -247,6 +180,22 @@ final class AudioFilePlayback
             }
             if ($position >= $length) {
                 $this->silenceFrame = $data;
+            } elseif ($aligned && $this->cacheable) {
+                $this->cachedBytes += strlen($data);
+                if ($this->cachedBytes > self::CACHE_BYTES) {
+                    $this->frames = [];
+                    $this->cacheable = false;
+                } else {
+                    $this->frames[$index] = $data;
+                    if ($this->cacheKey !== null && count($this->frames) === (int)ceil($length / $chunkSize)) {
+                        try {
+                            AudioCache::setEncoded($this->cacheKey, [
+                                'chunks' => $this->frames, 'complete' => true, 'frameCount' => count($this->frames),
+                            ]);
+                        } catch (Throwable) {
+                        }
+                    }
+                }
             }
         }
         return [$data, min($length, $position + $chunkSize)];
@@ -425,8 +374,8 @@ final class AudioFilePlayback
         return $data;
     }
 
-    /** Recover unconsumed raw PCM from a canceled lookahead before repacketizing it. */
-    private function restoreQueuedPcm(): bool
+    /** Recover a paused PCM frame before changing packet duration. */
+    private function restorePendingPcm(): bool
     {
         $queued = '';
         if ($this->pending !== null) {
@@ -434,15 +383,6 @@ final class AudioFilePlayback
                 return false;
             }
             $queued .= $this->pending[0];
-        }
-        if ($this->queue !== null) {
-            while ($this->queue->length() > 0) {
-                $frame = $this->queue->pop();
-                if (!is_array($frame) || !($frame[2] ?? false)) {
-                    return false;
-                }
-                $queued .= $frame[0];
-            }
         }
         if ($queued === '') {
             return true;
@@ -476,8 +416,6 @@ final class AudioFilePlayback
     {
         $this->closed = true;
         $this->generation++;
-        $this->queue?->close();
-        $this->queue = null;
         $this->frames = [];
         $this->pending = null;
         $this->silenceFrame = null;
