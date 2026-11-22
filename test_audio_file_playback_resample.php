@@ -343,3 +343,34 @@ foreach ([[48000, 2, 8000, 2], [8000, 2, 48000, 2], [24000, 2, 16000, 2], [16000
     $playback->close();
     echo "PASS 3000 playback RTP frames keep output buffer bounded\n";
 }
+
+// Use the real producer to fill a complete cache, including a short final frame.
+\Swoole\Coroutine\run(static function (): void {
+    $source = str_repeat('a', 320) . str_repeat('b', 320) . str_repeat('c', 2);
+    foreach ([true, false] as $loop) {
+        $context = playbackContext(8000, 1, 8000, 1, 20, $loop);
+        $playback = new AudioFilePlayback($source, ['rate' => 8000, 'numChannels' => 1, 'bitDepth' => 16],
+            'short-tail', static fn(string $pcm): string => $pcm);
+        try {
+            playbackCheck($playback->nextPayload($context) === str_repeat('a', 320), 'Wrong first frame');
+            $frames = new ReflectionProperty(AudioFilePlayback::class, 'frames');
+            $deadline = hrtime(true) + 1_000_000_000;
+            while ($frames->getValue($playback) === [] && hrtime(true) < $deadline) {
+                \Swoole\Coroutine::sleep(.001);
+            }
+            playbackCheck(count($frames->getValue($playback)) === 3, 'Producer did not publish the full cache');
+            playbackCheck($playback->nextPayload($context, static fn(): bool => false) === null, 'Paused cache advanced');
+            playbackCheck($playback->nextPayload($context) === str_repeat('b', 320), 'Cached pending frame changed');
+            playbackCheck($playback->nextPayload($context) === str_pad('cc', 320, "\0"), 'Wrong cached tail');
+            $expected = $loop ? str_repeat('a', 320) : str_repeat("\0", 320);
+            playbackCheck($playback->nextPayload($context) === $expected, 'Wrong frame after cached EOF');
+
+            $context = playbackContext(8000, 1, 8000, 1, 10, $loop);
+            $expected = $loop ? str_repeat('b', 160) : str_repeat("\0", 160);
+            playbackCheck($playback->nextPayload($context) === $expected, 'Old cache survived ptime change');
+        } finally {
+            $playback->close();
+        }
+    }
+    echo "PASS stateless playback cache, pending frame, padded EOF, loop and ptime change\n";
+});

@@ -2206,9 +2206,13 @@ class trunkController
                     return;
                 }
 
-                $packetCodecName = $channel->resolveCodecNameFromPt($rtpc->payloadType);
+                // Custom channels can override resolution or change the mapping while sharing PCM.
+                $mapping = $channel::class === MediaChannel::class && $channel->recordingEnabled
+                    ? $channel->getExplicitRxMapping($rtpc->payloadType) : null;
+                $packetCodecName = $mapping['codec'] ?? $channel->resolveCodecNameFromPt($rtpc->payloadType);
 
-                if (strtoupper($packetCodecName) === 'TELEPHONE-EVENT') {
+                $decoderCodec = strtoupper($packetCodecName);
+                if ($decoderCodec === 'TELEPHONE-EVENT') {
                     return;
                 }
 
@@ -2228,7 +2232,7 @@ class trunkController
 
                 $pcmData = null;
 
-                switch (strtoupper($packetCodecName)) {
+                switch ($decoderCodec) {
                     case 'PCMU':
                         $pcmData = decodePcmuToPcm($rtpc->payloadRaw);
                         break;
@@ -2283,9 +2287,15 @@ class trunkController
                 $channel->shareReceivedPcmForAcoustics($pcmData);
 
                 $frequencyPacket = null;
-
                 if ($channel->recordingEnabled || $hasPcmCallback) {
-                    $frequencyPacket = $channel->getFrequencyFromPtCodec($rtpc->payloadType);
+                    // Decoding or callable autoload may have changed the PT or live RX map.
+                    if ($decoderCodec === 'PCMA' && isset($mapping['codec'], $mapping['frequency'])) {
+                        $liveMapper = $channel->rxCodecMapper ?: $channel->codecMapper;
+                        if (($liveMapper[$rtpc->payloadType] ?? null) === $mapping['mapping']) {
+                            $frequencyPacket = $mapping['frequency'];
+                        }
+                    }
+                    $frequencyPacket ??= $channel->getFrequencyFromPtCodec($rtpc->payloadType);
                 }
 
                 $channelsPacket = max(1, (int)($this->mediaChannel->members[$targetId]['channels'] ?? 1));

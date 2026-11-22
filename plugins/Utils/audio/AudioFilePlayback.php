@@ -106,8 +106,17 @@ final class AudioFilePlayback
                 return null;
             }
         } else {
-            // Preserve direct synchronous callback use outside Swoole::run().
-            $frame = $this->prepareAt($this->position, $context);
+            $position = $this->position;
+            $chunkSize = $context['chunkSize'];
+            $length = strlen($this->audioData);
+            // Only complete stateless caches publish frames. EOF/loop and
+            // unaligned positions still use the normal preparation rules.
+            if ($this->frames !== [] && $position < $length && $position % $chunkSize === 0
+                && isset($this->frames[$index = intdiv($position, $chunkSize)])) {
+                $frame = [$this->frames[$index], min($length, $position + $chunkSize)];
+            } else {
+                $frame = $this->prepareAt($position, $context);
+            }
         }
 
         if ($canConsume !== null && !$canConsume($context, $this)) {

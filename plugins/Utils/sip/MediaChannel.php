@@ -6,14 +6,20 @@ use bcg729Channel;
 use ByteBuffer;
 use Closure;
 use gsmChannel;
+use InvalidArgumentException;
 use libspech\Cache\cache;
 use libspech\Cli\cli;
 use libspech\Network\network;
 use opusChannel;
+use RuntimeException;
+use SocketMutable;
+use Swoole\Buffer;
 use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 use Swoole\Coroutine\Socket;
 use Throwable;
 use function libspech\Sip\volumeAverage;
+use function psampler_binary_slice;
 
 
 class MediaChannel
@@ -41,146 +47,8 @@ class MediaChannel
     public bool $active = true;
 
     public int $connectTimeout = 30;
-
-
-    private int $packetTimeMs = self::DEFAULT_PACKET_TIME_MS;
-    private bool $receiveOnlyMode = false;
-    private bool $receiveCallbackEnabled = true;
-    private int $lastReceivedAudioAt = 0;
-    private mixed $unknownEndpointCallable = null;
-    private ?EarlyMediaAcousticTap $earlyMediaAcousticTap = null;
-    private string|false|null $receivedPcmForAcoustics = null;
-    private bool $nativeRtpReceive = false;
     public bool $debugEnabled = false;
-    private array $settings = [];
-    /** @var array<string,array{codec:?string,frequency:?int}> Parsed by mapping content, never by mutable PT/member identity. */
-    private array $parsedCodecMappings = [];
-    /** @var array<string,array{codec:string,frequency:int,channels:int,format:array{frequency:int,channels:int}}> */
-    private array $memberPcmFormats = [];
-    /** @var array<string,true> Explicitly replaced transports cannot autojoin. */
-    private array $retiredMemberEndpoints = [];
-    private $lastVoiceActivity = 0;
-
-    public function setSettings(array $settings): void
-    {
-        $this->settings = $settings;
-    }
-
-    /** Opt in before start(); unavailable native APIs fall back to recvfrom(). */
-    public function setNativeRtpReceive(bool $enabled): void
-    {
-        $this->nativeRtpReceive = $enabled;
-    }
-
-    /**
-     * Define o ptime default do MediaChannel.
-     *
-     * Membros que não informaram ptime continuam acompanhando este valor. Membros
-     * com ptime explícito preservam sua configuração individual.
-     */
-    public function setPacketTime(int $ptimeMs): void
-    {
-        if ($ptimeMs <= 0) {
-            throw new \InvalidArgumentException('Packet time deve ser maior que 0');
-        }
-
-        foreach ($this->members as $member) {
-            if (($member['ptimeExplicit'] ?? false) === true) {
-                continue;
-            }
-            $this->validatePacketTimeForCodec($ptimeMs, (string)($member['codec'] ?? ''));
-        }
-
-        $this->packetTimeMs = $ptimeMs;
-
-        foreach ($this->rtpChans as $ssrc => $channel) {
-            $memberId = $this->rtpChanMemberIds[$ssrc] ?? null;
-            if ($memberId !== null && ($this->members[$memberId]['ptimeExplicit'] ?? false) === true) {
-                continue;
-            }
-            if ($channel instanceof rtpChannel) {
-                $channel->setPacketTime($ptimeMs);
-            }
-        }
-
-        foreach ($this->members as $id => $member) {
-            if (($member['ptimeExplicit'] ?? false) === true) {
-                continue;
-            }
-            if (($member['rtpChannel'] ?? null) instanceof rtpChannel) {
-                $this->members[$id]['rtpChannel']->setPacketTime($ptimeMs);
-                $this->members[$id]['ptime'] = $ptimeMs;
-                $this->members[$id]['samplesPerPacket'] = $this->members[$id]['rtpChannel']->samplesPerPacket;
-                $this->members[$id]['relayFrameBytes'] = $this->members[$id]['samplesPerPacket'] * $this->members[$id]['channels'] * 2;
-                // Um residual criado com o frame anterior não pode ser reinterpretado
-                // com outro tamanho de packetização.
-                $this->members[$id]['pcmAccumulator'] = '';
-                $this->clearRelayBufferForMember($id);
-                unset($this->relayNextSendAtNs[$id]);
-            }
-        }
-    }
-
-    public function getPacketTime(): int
-    {
-        return $this->packetTimeMs;
-    }
-
-    public function onReceive(callable $callback): void
-    {
-        $this->onReceiveCallable = $callback;
-    }
-
-    /** Opt-in admission: bind a trusted endpoint synchronously, or its packet is dropped. */
-    public function onUnknownEndpoint(callable $callback): void
-    {
-        $this->unknownEndpointCallable = $callback;
-    }
-
-    /** Controls subsequent callback invocations without removing the registered callable. */
-    public function setReceiveCallbackEnabled(bool $enabled): void
-    {
-        $this->receiveCallbackEnabled = $enabled;
-    }
-
-    /** Last admitted audio arrival, including packets whose callback was disabled. */
-    public function getLastReceivedAudioAt(): int
-    {
-        return $this->lastReceivedAudioAt;
-    }
-
-    /** Independent opt-in observer; existing callbacks and members are untouched. */
-    public function setEarlyMediaAcousticTap(?EarlyMediaAcousticTap $tap): void
-    {
-        $this->earlyMediaAcousticTap?->close('tap_replaced');
-        $this->earlyMediaAcousticTap = $tap;
-    }
-
-    /** The receiveOnly trunk callback can lend its already decoded PCM synchronously. */
-    public function shareReceivedPcmForAcoustics(string $pcm): void
-    {
-        if ($this->earlyMediaAcousticTap) $this->receivedPcmForAcoustics = $pcm;
-    }
-
-    /** Keep RTP/member bookkeeping and callbacks, without forwarding received media. */
-    public function setReceiveOnlyMode(bool $enabled): void
-    {
-        $this->receiveOnlyMode = $enabled;
-    }
-
-    public function onDtmf(callable $callback): void
-    {
-        $this->onDtmfCallable = $callback;
-    }
-
-    public function onVadChange(callable $callback): void
-    {
-        $this->onVadChangeCallable = $callback;
-    }
-
-    public \SocketMutable $socket;
-
-
+    public SocketMutable $socket;
     /**
      * Array de membros com estrutura:
      * [
@@ -238,22 +106,13 @@ class MediaChannel
     public array $txCodecMapper = [];
     /** @var array<int,string> Explicit SDP mappings used for packets received by libspech. */
     public array $rxCodecMapper = [];
-    private ?\Swoole\Coroutine\Channel $blockChannel = null;
     public $onReceiveCallable = null;
     public $onDtmfCallable = null;
     public $onVadChangeCallable = null;
     public $onRecordingCallable = null;
     public bool $vadEnabled = false;
     public bool $isVoiceActive = false;
-    private float $vadThreshold = 2.0;
-    private int $vadHangoverFrames = 20;
-    private int $vadCurrentHangover = 0;
     public bool $recordingEnabled = false;
-    private string $recordingPath = '';
-    private array $dtmfLastEvent = [];
-    private int $dtmfDebounceMs = 100;
-    private array $dtmfPacketCache = []; // Cache para detectar retransmissões RFC 4733
-    private array $dtmfFiredGuard = []; // Guard temporal por (ssrc) para evitar disparo múltiplo do mesmo dígito
     public array $audioMetrics = [
         'total_packets' => 0,
         'lost_packets' => 0,
@@ -269,82 +128,77 @@ class MediaChannel
         'max_seq_gap' => 0,
         'codecs' => [],
     ];
-    private bool $audioMetricsEnabled = false;
+    public array $registeredIds = [];
+    public float $silenceProbeInterval = 0.5;
+    public array $rtpChans = [];
+    public Socket $eventSock;
+    public int $listenPort = 0;
+    public array $openChannels = [];
+    public int $portList = 0;
+    public array $options = [];
+    public int $retrys = 0;
+    public mixed $ssrc = 0;
+    public mixed $onStartCallable = false;
+    public bool $dtmfInUse = false;
+    public array $ptCodecsChannels = [];
+    public mixed $packetOnTimeoutCallable = false;
+    private int $packetTimeMs = self::DEFAULT_PACKET_TIME_MS;
+    private bool $receiveOnlyMode = false;
+    private bool $receiveCallbackEnabled = true;
+    private int $lastReceivedAudioAt = 0;
+    private mixed $unknownEndpointCallable = null;
+    private ?EarlyMediaAcousticTap $earlyMediaAcousticTap = null;
+    private string|false|null $receivedPcmForAcoustics = null;
+    private bool $nativeRtpReceive = false;
+    private array $settings = [];
+    /** @var array<string,array{mapping:string,codec:?string,frequency:?int}> Parsed by mapping content, never by mutable PT/member identity. */
+    private array $parsedCodecMappings = [];
+    /** @var array<string,array{codec:string,frequency:int,channels:int,format:array{frequency:int,channels:int}}> */
+    private array $memberPcmFormats = [];
+    /** @var array<string,true> Explicitly replaced transports cannot autojoin. */
+    private array $retiredMemberEndpoints = [];
+    private $lastVoiceActivity = 0;
+    private ?Channel $blockChannel = null;
+    private float $vadThreshold = 2.0;
+    private int $vadHangoverFrames = 20;
+    private int $vadCurrentHangover = 0;
+    private string $recordingPath = '';
+        private array $dtmfLastEvent = []; // Cache para detectar retransmissões RFC 4733
+        private int $dtmfDebounceMs = 100; // Guard temporal por (ssrc) para evitar disparo múltiplo do mesmo dígito
+private array $dtmfPacketCache = [];
+private array $dtmfFiredGuard = [];
     // Estado por ssrc para cálculo barato de perda/jitter (RFC 3550), sem funções pesadas
+    private bool $audioMetricsEnabled = false;
     private array $rtpStats = [];
     private int $metricJitterFrequency = 0;
-
     private bool $adaptationEnabled = false;
     private array $qualityReports = [];
     private int $adaptationCheckInterval = 50;
     private int $packetsProcessed = 0;
-    public array $registeredIds = [];
     private array $lastVadActivity = [];
     private int $vadTimeoutSeconds = 10;
     private float $vadRegistrationThreshold = 2.0;
     private float $lastSilenceProbeAt = 0.0;
-    public float $silenceProbeInterval = 0.5;
-
     /** @var array<string,bool> legs currently driven by an internal media source */
     private array $injectedLegs = [];
-
     /** @var array<string,PcmStreamConverter> Logical source leg/member to target leg/member. */
     private array $relayPcmStreams = [];
-
     /** @var array<string,PcmStreamConverter> One active injection stream per leg. */
     private array $injectionPcmStreams = [];
-
     /** @var array<string,bool> members whose relayed PCM is being drained by a pacer */
     private array $relayPacerRunning = [];
-
     /** @var array<string,int> next monotonic send deadline per destination member */
     private array $relayNextSendAtNs = [];
-
     /** @var array<string,array<string,int|float|string>> */
     private array $relayMetrics = [];
-
-
-    public function block($callback = null): void
-    {
-        if ($callback) {
-            $callback($this);
-        }
-        $this->blockChannel->pop();
-    }
-
-    public function unblock(): void
-    {
-        $this->active = false;
-        foreach ($this->members as $member) {
-            $member['relayWake']->close();
-        }
-        if ($this->blockChannel->length() === 0) {
-            $this->blockChannel->push(true);
-        }
-        $this->blockChannel->close();
-    }
-
-    public array $rtpChans = [];
     /** @var array<int,string> source SSRC => member id */
     private array $rtpChanMemberIds = [];
     /** @var array<string,string> */
     private array $legMemberIds = ['a' => '', 'b' => ''];
-    public Socket $eventSock;
-    public int $listenPort = 0;
-
-    public function onDestruct(callable $callback): void
-    {
-        $this->onDestructCallable = $callback;
-    }
-
-    public function __destruct()
-    {
-        ($this->onDestructCallable)(...)();
-    }
-
     private Closure $onDestructCallable;
+    private array $cacheKeys = [];
 
-    public function __construct(Socket|\SocketMutable &$socket, string $callId)
+    public function __construct(Socket|SocketMutable &$socket, string $callId)
     {
         // A non-static closure created here is bound to $this and makes the
         // MediaChannel retain itself. That delays destruction of closed RTP
@@ -362,117 +216,292 @@ class MediaChannel
         $this->channelEncode = new bcg729Channel();
         $this->channelDecode = new bcg729Channel();
 
-        $this->blockChannel = new \Swoole\Coroutine\Channel(1);
+        $this->blockChannel = new Channel(1);
 
 
         $this->adaptationEnabled = false;
         $this->qualityReports = [];
         $this->adaptationCheckInterval = 50;
         $this->packetsProcessed = 0;
-        $this->eventSock = new \SocketMutable(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->eventSock = new SocketMutable(AF_INET, SOCK_DGRAM, SOL_UDP);
         $this->rtpChans = [];
         $this->listenPort = $this->socket->getsockname()['port'];
     }
 
-    public function resolveCodecNameFromPt(int $pt): ?string
+    public function setSettings(array $settings): void
     {
-        $mapper = $this->rxCodecMapper !== [] ? $this->rxCodecMapper : $this->codecMapper;
-        $mapped = $this->codecNameFromMapper($mapper, $pt);
-        if ($mapped !== null) {
-            return $mapped;
-        }
-
-        // `ptCodecs` remains a legacy registry. Directional SDP maps take
-        // precedence whenever present, including for static PT numbers.
-        if ($this->rxCodecMapper === [] && isset($this->ptCodecs[$pt])) {
-            return $this->ptCodecs[$pt];
-        }
-
-        return $this->codecNameFromMapper(self::RTP_AVP_STATIC_CODECS, $pt);
+        $this->settings = $settings;
     }
 
-    public function resolveFrequencyFromPt(int $pt): int
+    /** Opt in before start(); unavailable native APIs fall back to recvfrom(). */
+    public function setNativeRtpReceive(bool $enabled): void
     {
-        $mapper = $this->rxCodecMapper !== [] ? $this->rxCodecMapper : $this->codecMapper;
-        $mapped = $this->frequencyFromMapper($mapper, $pt);
-        if ($mapped !== null) {
-            return $mapped;
-        }
-
-        if ($this->rxCodecMapper === [] && isset($this->ptFrequencies[$pt])) {
-            return $this->ptFrequencies[$pt];
-        }
-
-        return $this->frequencyFromMapper(self::RTP_AVP_STATIC_CODECS, $pt) ?? 8000;
+        $this->nativeRtpReceive = $enabled;
     }
 
-    /** @param array<int,string> $mapper */
-    private function codecNameFromMapper(array $mapper, int $pt): ?string
+    /**
+     * Define o ptime default do MediaChannel.
+     *
+     * Membros que não informaram ptime continuam acompanhando este valor. Membros
+     * com ptime explícito preservam sua configuração individual.
+     */
+    public function setPacketTime(int $ptimeMs): void
     {
-        if (!array_key_exists($pt, $mapper)) {
-            return null;
-        }
-        return $this->parseCodecMapping((string)$mapper[$pt])['codec'];
-    }
-
-    /** @param array<int,string> $mapper */
-    private function frequencyFromMapper(array $mapper, int $pt): ?int
-    {
-        if (!array_key_exists($pt, $mapper)) {
-            return null;
-        }
-        return $this->parseCodecMapping((string)$mapper[$pt])['frequency'];
-    }
-
-    /** @return array{codec:?string,frequency:?int} */
-    private function parseCodecMapping(string $mapping): array
-    {
-        // Read the current mapper entry on every lookup, then cache only its
-        // immutable string value. Direct edits, removals and member replacement
-        // cannot reuse a result from a different mapping or bypass fallbacks.
-        if (isset($this->parsedCodecMappings[$mapping])) {
-            return $this->parsedCodecMappings[$mapping];
+        if ($ptimeMs <= 0) {
+            throw new InvalidArgumentException('Packet time deve ser maior que 0');
         }
 
-        $separator = strpos($mapping, '/');
-        $codec = trim($separator === false ? $mapping : substr($mapping, 0, $separator));
-        $frequency = 0;
-        if ($separator !== false) {
-            $start = $separator + 1;
-            $end = strpos($mapping, '/', $start);
-            $frequency = (int)($end === false
-                ? substr($mapping, $start)
-                : substr($mapping, $start, $end - $start));
+        foreach ($this->members as $member) {
+            if (($member['ptimeExplicit'] ?? false) === true) {
+                continue;
+            }
+            $this->validatePacketTimeForCodec($ptimeMs, (string)($member['codec'] ?? ''));
         }
 
-        return $this->parsedCodecMappings[$mapping] = [
-            'codec' => $codec === '' ? null : $codec,
-            'frequency' => $frequency > 0 ? $frequency : null,
-        ];
-    }
+        $this->packetTimeMs = $ptimeMs;
 
-    /** @param array<string,mixed>|null $member */
-    private function resolveRxCodecNameForMember(int $pt, ?array $member): ?string
-    {
-        if (is_array($member)) {
-            $mapped = $this->codecNameFromMapper((array)($member['rxCodecMapper'] ?? []), $pt);
-            if ($mapped !== null) {
-                return $mapped;
+        foreach ($this->rtpChans as $ssrc => $channel) {
+            $memberId = $this->rtpChanMemberIds[$ssrc] ?? null;
+            if ($memberId !== null && ($this->members[$memberId]['ptimeExplicit'] ?? false) === true) {
+                continue;
+            }
+            if ($channel instanceof rtpChannel) {
+                $channel->setPacketTime($ptimeMs);
             }
         }
-        return $this->resolveCodecNameFromPt($pt);
-    }
 
-    /** @param array<string,mixed>|null $member */
-    private function resolveRxFrequencyForMember(int $pt, ?array $member): int
-    {
-        if (is_array($member)) {
-            $mapped = $this->frequencyFromMapper((array)($member['rxCodecMapper'] ?? []), $pt);
-            if ($mapped !== null) {
-                return $mapped;
+        foreach ($this->members as $id => $member) {
+            if (($member['ptimeExplicit'] ?? false) === true) {
+                continue;
+            }
+            if (($member['rtpChannel'] ?? null) instanceof rtpChannel) {
+                $this->members[$id]['rtpChannel']->setPacketTime($ptimeMs);
+                $this->members[$id]['ptime'] = $ptimeMs;
+                $this->members[$id]['samplesPerPacket'] = $this->members[$id]['rtpChannel']->samplesPerPacket;
+                $this->members[$id]['relayFrameBytes'] = $this->members[$id]['samplesPerPacket'] * $this->members[$id]['channels'] * 2;
+                // Um residual criado com o frame anterior não pode ser reinterpretado
+                // com outro tamanho de packetização.
+                $this->members[$id]['pcmAccumulator'] = '';
+                $this->clearRelayBufferForMember($id);
+                unset($this->relayNextSendAtNs[$id]);
             }
         }
-        return $this->resolveFrequencyFromPt($pt);
+    }
+
+    private function validatePacketTimeForCodec(int $ptimeMs, string $codec): void
+    {
+        if (strtoupper(trim($codec)) === 'GSM' && ($ptimeMs % self::GSM_FRAME_DURATION_MS) !== 0) {
+            throw new InvalidArgumentException('Packet time de GSM deve ser múltiplo de 20 ms');
+        }
+    }
+
+    private function clearRelayBufferForMember(string $id): void
+    {
+        $buffer = $this->members[$id]['relayPcmBuffer'] ?? null;
+        if ($buffer instanceof ByteBuffer) {
+            $buffer->clear();
+        }
+        unset($this->members[$id]['relayPcmAccumulator']);
+    }
+
+    public function getPacketTime(): int
+    {
+        return $this->packetTimeMs;
+    }
+
+    public function onReceive(callable $callback): void
+    {
+        $this->onReceiveCallable = $callback;
+    }
+
+    /** Opt-in admission: bind a trusted endpoint synchronously, or its packet is dropped. */
+    public function onUnknownEndpoint(callable $callback): void
+    {
+        $this->unknownEndpointCallable = $callback;
+    }
+
+    /** Controls subsequent callback invocations without removing the registered callable. */
+    public function setReceiveCallbackEnabled(bool $enabled): void
+    {
+        $this->receiveCallbackEnabled = $enabled;
+    }
+
+    /** Last admitted audio arrival, including packets whose callback was disabled. */
+    public function getLastReceivedAudioAt(): int
+    {
+        return $this->lastReceivedAudioAt;
+    }
+
+    /** Independent opt-in observer; existing callbacks and members are untouched. */
+    public function setEarlyMediaAcousticTap(?EarlyMediaAcousticTap $tap): void
+    {
+        $this->earlyMediaAcousticTap?->close('tap_replaced');
+        $this->earlyMediaAcousticTap = $tap;
+    }
+
+    public function close(): void
+    {
+        $this->earlyMediaAcousticTap?->close('channel_closed');
+        $this->earlyMediaAcousticTap = null;
+        $this->receivedPcmForAcoustics = null;
+        $this->active = false;
+        // Wake the coroutine that owns recvfrom so it can close its socket.
+        // This keeps the longer idle timeout without delaying port release.
+        $this->socket->cancel(SWOOLE_EVENT_READ);
+        // cancel() resumes a suspended receiver synchronously. If no receiver
+        // exists (close before start, or close from its callback), close here.
+        if (!$this->socket->isClosed()) {
+            $this->socket->destroy();
+        }
+        foreach ($this->members as $member) {
+            $member['relayWake']->close();
+        }
+        // Teardown discards DSP history and residual PCM; it must never emit a FIR tail.
+        $this->relayPcmStreams = [];
+        $this->injectionPcmStreams = [];
+        $this->parsedCodecMappings = [];
+        $this->memberPcmFormats = [];
+
+        // RtpSession installs closures that capture itself. Clear them
+        // explicitly so MediaChannel -> callback -> RtpSession -> socket does
+        // not retain closed kernel FDs until an eventual cyclic-GC pass.
+        $this->onReceiveCallable = null;
+        $this->unknownEndpointCallable = null;
+        $this->onDtmfCallable = null;
+        $this->onVadChangeCallable = null;
+        $this->onRecordingCallable = null;
+        $this->onStartCallable = false;
+        $this->packetOnTimeoutCallable = false;
+
+        try {
+            if (!$this->eventSock->isClosed()) {
+                $this->eventSock->close();
+            }
+        } catch (Throwable $e) {
+        }
+
+        // Limpa o blockChannel
+        if ($this->blockChannel) {
+            try {
+                // Consumir dados pendentes
+                while (!$this->blockChannel->isEmpty()) {
+                    $this->blockChannel->pop(0.001);
+                }
+                // Fechar o channel
+                $this->blockChannel->close();
+            } catch (Throwable $e) {
+            }
+        }
+
+        // Limpa os canais opus
+        foreach ($this->openChannels as $channel) {
+            try {
+                if (is_a($channel, opusChannel::class)) {
+                    if (method_exists($channel, 'destroy')) {
+                        $channel->destroy();
+                    }
+                }
+            } catch (Throwable $e) {
+            }
+        }
+
+        // Limpa os rtpChans
+        foreach ($this->rtpChans as $channel) {
+            try {
+                if (is_a($channel, rtpChannel::class)) {
+                    if (property_exists($channel, 'bcg729Channel')) {
+                        $channel->bcg729Channel->close();
+                    }
+                }
+            } catch (Throwable $e) {
+            }
+        }
+
+        // Política de fechamento: PCM residual é descartado. Completar com silêncio
+        // enviaria áudio novo durante teardown e poderia atrasar/ultrapassar o BYE.
+        foreach ($this->members as $id => $member) {
+            try {
+                $destroyedOpus = [];
+                foreach (['opusEncoder', 'opusDecoder', 'opus'] as $opusKey) {
+                    $opus = $member[$opusKey] ?? null;
+                    if (!$opus instanceof opusChannel) {
+                        continue;
+                    }
+                    $objectId = spl_object_id($opus);
+                    if (!isset($destroyedOpus[$objectId]) && method_exists($opus, 'destroy')) {
+                        $opus->destroy();
+                        $destroyedOpus[$objectId] = true;
+                    }
+                }
+                if (($member['bcg729Channel'] ?? null) instanceof bcg729Channel) {
+                    $member['bcg729Channel']->close();
+                }
+                foreach (['gsmEncoder', 'gsmDecoder'] as $gsmKey) {
+                    $gsm = $member[$gsmKey] ?? null;
+                    if ($gsm instanceof gsmChannel) {
+                        $gsm->close();
+                    }
+                }
+                $this->members[$id]['pcmAccumulator'] = '';
+                $this->clearRelayBufferForMember($id);
+                if (isset($member['rtpChannel'])) {
+                    unset($member['rtpChannel']);
+                }
+            } catch (Throwable $e) {
+            }
+        }
+
+        // Limpa arrays
+        $this->members = [];
+        $this->injectedLegs = [];
+        $this->relayPacerRunning = [];
+        $this->relayNextSendAtNs = [];
+        $this->relayMetrics = [];
+        $this->rtpChans = [];
+        $this->rtpChanMemberIds = [];
+        $this->openChannels = [];
+
+//        cli::pcl("MediaChannel fechado Call-ID: {$this->callId}", 'green');
+    }
+
+    /** The receiveOnly trunk callback can lend its already decoded PCM synchronously. */
+    public function shareReceivedPcmForAcoustics(string $pcm): void
+    {
+        if ($this->earlyMediaAcousticTap) $this->receivedPcmForAcoustics = $pcm;
+    }
+
+    /** Keep RTP/member bookkeeping and callbacks, without forwarding received media. */
+    public function setReceiveOnlyMode(bool $enabled): void
+    {
+        $this->receiveOnlyMode = $enabled;
+    }
+
+    public function onDtmf(callable $callback): void
+    {
+        $this->onDtmfCallable = $callback;
+    }
+
+    public function onVadChange(callable $callback): void
+    {
+        $this->onVadChangeCallable = $callback;
+    }
+
+    public function block($callback = null): void
+    {
+        if ($callback) {
+            $callback($this);
+        }
+        $this->blockChannel->pop();
+    }
+
+    public function onDestruct(callable $callback): void
+    {
+        $this->onDestructCallable = $callback;
+    }
+
+    public function __destruct()
+    {
+        ($this->onDestructCallable)(...)();
     }
 
     public function enableVAD(float $threshold = 2.0): void
@@ -497,189 +526,9 @@ class MediaChannel
         $this->vadTimeoutSeconds = $timeoutSeconds;
     }
 
-    public array $openChannels = [];
-    public int $portList = 0;
-    public array $options = [];
-    public int $retrys = 0;
-    public mixed $ssrc = 0;
-
-    private array $cacheKeys = [];
-
-    public function generateDeterministicSsrc(string $ipPort): int
-    {
-        if (isset($this->cacheKeys[$ipPort])) {
-            return $this->cacheKeys[$ipPort];
-        }
-        if (!cache::get('local_ip')) {
-            cache::set('local_ip', network::getLocalIpv6());
-        }
-
-
-        // Hash SHA-1 da string IP:porta (gera 40 caracteres hex)
-        $hash = sha1($ipPort . cache::get('local_ip'));
-
-        // Pegar os primeiros 8 caracteres hex (32 bits)
-        $hex = substr($hash, 0, 8);
-
-        // Converter para inteiro (0 a 0xFFFFFFFF)
-        $ssrc = (int)hexdec($hex);
-
-        // Garantir que está dentro do range de 32 bits
-        $result = $ssrc & 0xFFFFFFFF;
-        if (!cache::exists('ssrcs')) cache::set('ssrcs', []);
-        if (!in_array($result, cache::get('ssrcs'))) {
-            cache::join('ssrcs', $result);
-        }
-
-        $this->cacheKeys[$ipPort] = $result;
-        return $result;
-    }
-
-
-    public mixed $onStartCallable = false;
-
     public function onStart(callable $callable): void
     {
         $this->onStartCallable = $callable;
-    }
-
-    /**
-     * Faz forward de pacotes DTMF (telephone-event) para todos os membros
-     * Mantém o timestamp original do evento DTMF e ajusta o PT conforme necessário
-     *
-     * @param rtpc $rtpc Pacote RTP original com evento DTMF
-     * @param array $peer Informações do peer de origem ['address' => string, 'port' => int]
-     * @param string $idFrom Identificador do membro de origem (address:port)
-     * @param array $destinationChannels Array de canais RTP por destino (passado por referência)
-     */
-    private function forwardDtmfToMembers(rtpc $rtpc, array $peer, string $idFrom): void
-    {
-        $payload = $rtpc->payloadRaw;
-
-        if (strlen($payload) >= 4) {
-            $event = ord($payload[0]);
-            $e_r_volume = ord($payload[1]);
-            $end = ($e_r_volume & 0x80) >> 7;
-            $volume = $e_r_volume & 0x3F;
-
-            $duration = (ord($payload[2]) << 8) | ord($payload[3]);
-        } else {
-            cli::pcl("Invalid DTMF payload length: " . strlen($payload), 'red');
-            return;
-        }
-
-
-        foreach ($this->members as $targetId => $info) {
-            if ($targetId === $idFrom) {
-                continue;
-            }
-            $isFirstPacket = ($rtpc->marker === 1);
-            //if ($isFirstPacket) cli::pcl("DTMF: {$event} {$volume} {$duration} {$end} {$targetId}", 'bold_green');
-
-
-            //
-
-
-            $frequencyMember = $this->ptCodecsFrequency[$info['codec']] ?? 8000;
-
-            // Encontrar o PT correto do telephone-event para este destino
-            $telephoneEventPt = $this->findTelephoneEventPt($frequencyMember);
-
-            // Configurar o PT do telephone-event no canal de destino
-            $this->members[$targetId]['rtpChannel']->setNewPtDTMF($telephoneEventPt);
-
-
-            // Construir e enviar pacote DTMF mantendo a timeline própria do canal de destino.
-            // Usar o timestamp do remetente quebra a continuidade RTP no destino, gerando
-            // "Jitter buffer empty / lost frames". Aqui o timestamp do evento é congelado na
-            // timeline de áudio atual do canal e avançado pela duração ao final do evento.
-            $this->relayDtmfPayloadForMember(
-                $targetId,
-                $rtpc,
-                $event,
-                $volume,
-                $duration,
-                $isFirstPacket,
-                $end === 1
-            );
-        }
-    }
-
-    private function relayDtmfPayloadForMember(
-        string $targetId,
-        rtpc   $sourcePacket,
-        int    $event,
-        int    $volume,
-        int    $duration,
-        bool   $isFirstPacket,
-        bool   $isEnd
-    ): void
-    {
-        $member = $this->members[$targetId] ?? null;
-        $channel = $member['rtpChannel'] ?? null;
-        if (!is_array($member) || !$channel instanceof rtpChannel) {
-            return;
-        }
-
-        $eventKey = $sourcePacket->ssrc . ':' . $sourcePacket->timestamp . ':' . $event;
-        $state = $member['dtmfRelay'] ?? null;
-        if ($isFirstPacket || !is_array($state) || ($state['eventKey'] ?? '') !== $eventKey) {
-            $state = [
-                'eventKey' => $eventKey,
-                'lastProgressDuration' => 0,
-                'emitted' => false,
-                'endForwarded' => false,
-            ];
-        }
-
-        // O campo duration recebido está no clock RFC4733. Para decidir quantos
-        // pacotes o destino precisa, usamos o ptime individual dele nesse mesmo clock.
-        $eventClockRate = max(1, $this->resolveFrequencyFromPt($sourcePacket->getCodec()));
-        $durationStep = max(1, (int)round(($eventClockRate * $channel->packetTimeMs) / 1000));
-        $nextDuration = (int)$state['lastProgressDuration'] + $durationStep;
-
-        while ($nextDuration <= $duration) {
-            $payload = pack('CCn', $event, $volume & 0x3F, $nextDuration);
-            $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], false, $nextDuration);
-            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
-            $state['emitted'] = true;
-            $state['lastProgressDuration'] = $nextDuration;
-            $nextDuration += $durationStep;
-        }
-
-        if ($isEnd) {
-            // Retransmissões E recebidas continuam sendo encaminhadas, mas nunca
-            // avançam novamente a timeline do destino.
-            $payload = pack('CCn', $event, 0x80 | ($volume & 0x3F), $duration);
-            $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], true, $duration);
-            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
-            $state['emitted'] = true;
-            if (!$state['endForwarded'] && $duration > $state['lastProgressDuration']) {
-                $residualDuration = $duration - $state['lastProgressDuration'];
-                $residualSamples = (int)round(($residualDuration * $channel->sampleRate) / $eventClockRate);
-                $channel->advanceTimestampBySamples($residualSamples);
-            }
-            $state['endForwarded'] = true;
-        }
-
-        $this->members[$targetId]['dtmfRelay'] = $state;
-    }
-
-    private function isRtcpPacket(string $packet): bool
-    {
-        if (strlen($packet) < 4) {
-            return false;
-        }
-
-        $version = (ord($packet[0]) >> 6) & 0x03;
-
-        if ($version !== 2) {
-            return false;
-        }
-
-        $type = ord($packet[1]);
-
-        return $type >= 200 && $type <= 207;
     }
 
     public function start(): void
@@ -691,10 +540,10 @@ class MediaChannel
                 $nativeBuffer = null;
                 if ($this->nativeRtpReceive
                     && function_exists('psampler_binary_slice')
-                    && class_exists(\Swoole\Buffer::class, false)
+                    && class_exists(Buffer::class, false)
                     && method_exists($this->socket, 'recvfromInto')
                     && method_exists(ByteBuffer::class, 'supportsNativeBuffer')) {
-                    $candidate = new \Swoole\Buffer(65536);
+                    $candidate = new Buffer(65536);
                     if (ByteBuffer::supportsNativeBuffer($candidate)) {
                         $nativeBuffer = $candidate;
                     }
@@ -719,7 +568,7 @@ class MediaChannel
                             } elseif (!$this->socket->isClosed()) {
                                 $this->socket->close();
                             }
-                        } catch (\Throwable) {
+                        } catch (Throwable) {
                         }
                         try {
                             if (method_exists($this->eventSock, 'destroy')) {
@@ -727,7 +576,7 @@ class MediaChannel
                             } elseif (!$this->eventSock->isClosed()) {
                                 $this->eventSock->close();
                             }
-                        } catch (\Throwable) {
+                        } catch (Throwable) {
                         }
                         return;
                     }
@@ -744,7 +593,7 @@ class MediaChannel
                         $packetLength = $bytes === false ? 0 : $bytes;
                         $packet = $packetLength > 0;
                         // recvfrom's falsey string "0" also follows the idle path.
-                        if ($packetLength === 1 && \psampler_binary_slice($nativeBuffer, 0, 1) === '0') {
+                        if ($packetLength === 1 && psampler_binary_slice($nativeBuffer, 0, 1) === '0') {
                             $packet = false;
                         }
                     } else {
@@ -761,7 +610,7 @@ class MediaChannel
 
                         $errCode = (int)($this->socket->errCode ?? 0);
                         if ($nativeBuffer !== null && ($bytes === 0
-                            || ($bytes === false && defined('SOCKET_EMSGSIZE') && $errCode === SOCKET_EMSGSIZE))) {
+                                || ($bytes === false && defined('SOCKET_EMSGSIZE') && $errCode === SOCKET_EMSGSIZE))) {
                             // Empty/oversized datagrams are not fatal and do not
                             // refresh inactivity. Run the existing idle policy.
                             $errCode = 0;
@@ -840,7 +689,7 @@ class MediaChannel
                     // share it. Short datagrams keep their previous RTCP policy.
                     $nativeHeader = $nativeBuffer === null
                         ? null
-                        : \psampler_binary_slice($nativeBuffer, 0, min(12, $packetLength));
+                        : psampler_binary_slice($nativeBuffer, 0, min(12, $packetLength));
                     if ($this->isRtcpPacket($nativeHeader ?? $packet)) {
                         if ($this->audioMetricsEnabled) {
                             $this->audioMetrics['rtcp_packets']++;
@@ -1026,7 +875,6 @@ class MediaChannel
                     }
 
 
-
                     $sourceMember = $this->members[$idFrom] ?? [];
                     $sourceFrequency = $this->resolveRxFrequencyForMember($pt, $sourceMember);
                     if ($sourceFrequency <= 0) $sourceFrequency = 8000;
@@ -1146,7 +994,7 @@ class MediaChannel
                     } elseif (!$this->socket->isClosed()) {
                         $this->socket->close();
                     }
-                } catch (\Throwable) {
+                } catch (Throwable) {
                 }
                 try {
                     if (method_exists($this->eventSock, 'destroy')) {
@@ -1154,120 +1002,136 @@ class MediaChannel
                     } elseif (!$this->eventSock->isClosed()) {
                         $this->eventSock->close();
                     }
-                } catch (\Throwable) {
+                } catch (Throwable) {
                 }
             }
         });
     }
-    /**
-     * Repacketized bridge audio must leave at the destination ptime. A source RTP
-     * carrying 40/60 ms can produce two or three 20 ms destination frames; sending
-     * those frames in the receive callback creates a burst followed by an equally
-     * long gap and repeatedly starves endpoint jitter buffers.
-     */
-    private function queueRelayedPcmForMember(string $id, string $pcm): void
+
+    public function unblock(): void
     {
-        if (!isset($this->members[$id])) {
+        $this->active = false;
+        foreach ($this->members as $member) {
+            $member['relayWake']->close();
+        }
+        if ($this->blockChannel->length() === 0) {
+            $this->blockChannel->push(true);
+        }
+        $this->blockChannel->close();
+    }
+
+    private function sendSilenceProbeToMembers(float $currentTime): void
+    {
+        if (empty($this->members)) {
             return;
         }
-        $member = &$this->members[$id];
-        $channel = $member['rtpChannel'] ?? null;
+
+        if (($currentTime - $this->lastSilenceProbeAt) < $this->silenceProbeInterval) {
+            return;
+        }
+
+        $this->lastSilenceProbeAt = $currentTime;
+
+        foreach ($this->members as $idMember => $member) {
+            $memberLeg = strtolower((string)($member['leg'] ?? ''));
+            if ($memberLeg !== '' && isset($this->injectedLegs[$memberLeg])) {
+                continue;
+            }
+            if (empty($member['address']) || empty($member['port'])) {
+                continue;
+            }
+
+            if (!isset($member['rtpChannel'])) {
+                continue;
+            }
+
+            try {
+                $this->queuePcmForMember($idMember, $this->makeSilencePcmForMember($idMember), false);
+            } catch (Throwable $e) {
+            }
+        }
+    }
+
+    /**
+     * Internal silence probes can skip metadata; public injection keeps the
+     * default list of metadata for every emitted frame.
+     *
+     * @return list<array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}>
+     */
+    private function queuePcmForMember(string $id, string $pcm, bool $withMetadata = true): array
+    {
+        if (!isset($this->members[$id]) || !is_array($this->members[$id])) {
+            throw new RuntimeException('playback_rtp_channel_not_found');
+        }
+        $channel = $this->members[$id]['rtpChannel'] ?? null;
         if (!$channel instanceof rtpChannel) {
-            throw new \RuntimeException('relay_rtp_channel_not_found');
+            throw new RuntimeException('playback_rtp_channel_not_found');
         }
 
         $format = $this->pcmFormatForMember($id);
         $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
         if ($frameBytes <= 0) {
-            throw new \RuntimeException('relay_frame_size_invalid');
-        }
-        $member['relayFrameBytes'] = $frameBytes;
-
-        /** @var ByteBuffer $buffer */
-        $buffer = $member['relayPcmBuffer'];
-        /** @var \Swoole\Coroutine\Channel $wake */
-        $wake = $member['relayWake'];
-        if ($pcm !== '') {
-            $buffer->append($pcm);
+            throw new RuntimeException('playback_frame_size_invalid');
         }
 
-        $maxFrames = max(2, (int)ceil(self::MAX_RELAY_BACKLOG_MS / $channel->packetTimeMs));
-        $bufferBytes = $buffer->length();
-        $excessBytes = $bufferBytes - $frameBytes * $maxFrames;
-        if ($excessBytes > 0) {
-            // Match the old whole-frame discard, including a partial excess.
-            $droppedFrames = intdiv($excessBytes - 1, $frameBytes) + 1;
-            $droppedBytes = $droppedFrames * $frameBytes;
-            $buffer->discard($droppedBytes);
-            $bufferBytes -= $droppedBytes;
-            $this->relayMetrics[$id]['dropped_frames'] += $droppedFrames;
-        }
-        $this->relayMetrics[$id]['max_queue_frames'] = max($this->relayMetrics[$id]['max_queue_frames'], intdiv($bufferBytes, $frameBytes));
-        if (isset($this->relayPacerRunning[$id])) {
-            // Um único sinal pendente basta para retomar o consumo do buffer.
-            if (!$wake->isFull()) {
-                $wake->push(true, 0.0);
+        $this->members[$id]['ptime'] = $channel->packetTimeMs;
+        $this->members[$id]['samplesPerPacket'] = $channel->samplesPerPacket;
+        $this->members[$id]['pcmAccumulator'] = (string)($this->members[$id]['pcmAccumulator'] ?? '');
+        $this->members[$id]['pcmAccumulator'] .= $pcm;
+
+        $sent = [];
+        while (($availableBytes = strlen($this->members[$id]['pcmAccumulator'])) >= $frameBytes) {
+            if ($availableBytes === $frameBytes) {
+                $frame = $this->members[$id]['pcmAccumulator'];
+                $this->members[$id]['pcmAccumulator'] = '';
+            } else {
+                $frame = substr($this->members[$id]['pcmAccumulator'], 0, $frameBytes);
+                $this->members[$id]['pcmAccumulator'] = substr($this->members[$id]['pcmAccumulator'], $frameBytes);
             }
-            return;
-        }
 
-        if (!$this->active || !isset($this->members[$id]) || isset($this->relayPacerRunning[$id])) {
-            return;
-        }
-
-        $this->relayPacerRunning[$id] = true;
-        Coroutine::create(function () use ($id, $channel, $buffer, $wake): void {
-            $nextSendAtNs = hrtime(true);
-            try {
-                while ($this->active && ($this->members[$id]['relayWake'] ?? null) === $wake) {
-                    $frameBytes = $this->members[$id]['relayFrameBytes'];
-                    // Sem um frame completo, aguarda PCM sem encerrar o pacer.
-                    while (!$buffer->has($frameBytes)) {
-                        if ($wake->pop() === false
-                            || !$this->active
-                            || ($this->members[$id]['relayWake'] ?? null) !== $wake) {
-                            return;
-                        }
-                        $frameBytes = $this->members[$id]['relayFrameBytes'];
-                    }
-
-                    $intervalNs = $channel->packetTimeMs * 1_000_000;
-                    $nowNs = hrtime(true);
-                    if ($nextSendAtNs < ($nowNs - $intervalNs)) {
-                        $nextSendAtNs = $nowNs;
-                    }
-                    $remainingNs = $nextSendAtNs - $nowNs;
-                    if ($remainingNs > 0) {
-                        Coroutine::sleep(max(0.001, $remainingNs / 1_000_000_000));
-                    }
-
-                    if (!$this->active || ($this->members[$id]['relayWake'] ?? null) !== $wake) {
-                        return;
-                    }
-                    if ($frameBytes !== $this->members[$id]['relayFrameBytes'] || !$buffer->has($frameBytes)) {
-                        continue;
-                    }
-                    $frame = $buffer->pop($frameBytes);
-                    $sentAtNs = hrtime(true);
-                    $lateNs = max(0, $sentAtNs - $nextSendAtNs);
-                    if ($lateNs >= 2_000_000) $this->relayMetrics[$id]['late_packets']++;
-                    $this->relayMetrics[$id]['max_late_ms'] = max($this->relayMetrics[$id]['max_late_ms'], $lateNs / 1_000_000);
-                    $this->recordRelayInterval($id, $sentAtNs, $channel->packetTimeMs);
-                    $this->sendPcmFrameForMember($id, $channel, $frame, false);
-                    $this->relayMetrics[$id]['packets_sent']++;
-                    $nextSendAtNs += $intervalNs;
-                }
-            } catch (Throwable $e) {
-                if ($this->debugEnabled) {
-                    cli::pcl("{$this->callId} MediaChannel relay pacer {$id}: {$e->getMessage()}", 'red');
-                }
-            } finally {
-                if (!isset($this->members[$id]) || $this->members[$id]['relayWake'] === $wake) {
-                    unset($this->relayPacerRunning[$id]);
-                }
+            // Publish consumption before sendto(), which can yield or throw.
+            $metadata = $this->sendPcmFrameForMember($id, $channel, $frame, $withMetadata);
+            if ($withMetadata) {
+                $sent[] = $metadata;
             }
-        });
+        }
+
+        return $sent;
     }
+
+    /** @return array{frequency:int,channels:int} */
+    private function pcmFormatForMember(string $id): array
+    {
+        $member = $this->members[$id] ?? null;
+        if (!is_array($member)) {
+            throw new RuntimeException('playback_member_not_found');
+        }
+
+        $codec = (string)($member['codec'] ?? '');
+        $frequency = (int)($member['frequency'] ?? 8000);
+        $channels = (int)($member['channels'] ?? 1);
+        $cached = $this->memberPcmFormats[$id] ?? null;
+        // Members are public: validate all inputs even when changed directly,
+        // rather than relying only on addMember()/setPacketTime() invalidation.
+        // Ptime/frame size are deliberately not cached here: callers use the
+        // current rtpChannel samplesPerPacket when calculating frame bytes.
+        if ($cached !== null && $cached['codec'] === $codec
+            && $cached['frequency'] === $frequency && $cached['channels'] === $channels) {
+            return $cached['format'];
+        }
+
+        $format = in_array(strtoupper($codec), ['PCMA', 'PCMU', 'G729', 'GSM'], true)
+            ? ['frequency' => 8000, 'channels' => 1]
+            : ['frequency' => max(1, $frequency), 'channels' => max(1, $channels)];
+        $this->memberPcmFormats[$id] = [
+            'codec' => $codec,
+            'frequency' => $frequency,
+            'channels' => $channels,
+            'format' => $format,
+        ];
+        return $format;
+    }
+
     /**
      * @return array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}|null
      */
@@ -1275,7 +1139,7 @@ class MediaChannel
     {
         $payload = $this->encodePcmFrameForMember($id, $frame);
         if ($payload === '') {
-            throw new \RuntimeException('playback_encode_failed');
+            throw new RuntimeException('playback_encode_failed');
         }
 
         if ($withMetadata) {
@@ -1310,16 +1174,225 @@ class MediaChannel
             'OPUS' => $this->encodeOpusFrameForMember($id, $pcmFrame),
             'G729' => $this->encodeG729FrameForMember($id, $pcmFrame),
             'GSM' => $this->encodeGsmFrameForMember($id, $pcmFrame),
-            default => throw new \RuntimeException('playback_codec_not_supported'),
+            default => throw new RuntimeException('playback_codec_not_supported'),
         };
     }
 
+    private function encodeOpusFrameForMember(string $id, string $pcmFrame): string
+    {
+        $encoder = $this->members[$id]['opusEncoder'] ?? $this->members[$id]['opus'] ?? null;
+        if (!$encoder instanceof opusChannel) {
+            throw new RuntimeException('playback_opus_encoder_not_found');
+        }
+        return $encoder->encode($pcmFrame);
+    }
+
+    private function encodeG729FrameForMember(string $id, string $pcmFrame): string
+    {
+        if (!isset($this->members[$id]['bcg729Channel']) || !$this->members[$id]['bcg729Channel'] instanceof bcg729Channel) {
+            $this->members[$id]['bcg729Channel'] = new bcg729Channel();
+        }
+        $pcmBytes = strlen($pcmFrame);
+        if (($pcmBytes % 160) !== 0) {
+            throw new RuntimeException('playback_g729_frame_invalid');
+        }
+
+        $payload = '';
+        $encoder = $this->members[$id]['bcg729Channel'];
+        for ($offset = 0; $offset < $pcmBytes; $offset += 160) {
+            $payload .= $encoder->encode(substr($pcmFrame, $offset, 160));
+        }
+        return $payload;
+    }
+
+    private function encodeGsmFrameForMember(string $id, string $pcmFrame): string
+    {
+        $encoder = $this->members[$id]['gsmEncoder'] ?? null;
+        $pcmBytes = strlen($pcmFrame);
+        if (!$encoder instanceof gsmChannel) {
+            throw new RuntimeException('playback_gsm_encoder_not_found');
+        }
+        if ($pcmBytes === 0 || ($pcmBytes % self::GSM_PCM_BYTES_PER_FRAME) !== 0) {
+            throw new RuntimeException('playback_gsm_frame_invalid');
+        }
+
+        $payload = $encoder->encode($pcmFrame);
+        $expectedBytes = intdiv($pcmBytes, self::GSM_PCM_BYTES_PER_FRAME) * self::GSM_BYTES_PER_FRAME;
+        if ($payload === false || strlen($payload) !== $expectedBytes) {
+            throw new RuntimeException('playback_gsm_encode_failed');
+        }
+        return $payload;
+    }
+
+    private function makeSilencePcmForMember(string $id): string
+    {
+        $member = $this->members[$id] ?? null;
+        $channel = $member['rtpChannel'] ?? null;
+        if (!is_array($member) || !$channel instanceof rtpChannel) {
+            throw new RuntimeException('silence_member_not_found');
+        }
+        $format = $this->pcmFormatForMember($id);
+        return str_repeat("\x00\x00", $channel->samplesPerPacket * $format['channels']);
+    }
+
+    private function isRtcpPacket(string $packet): bool
+    {
+        if (strlen($packet) < 4) {
+            return false;
+        }
+
+        $version = (ord($packet[0]) >> 6) & 0x03;
+
+        if ($version !== 2) {
+            return false;
+        }
+
+        $type = ord($packet[1]);
+
+        return $type >= 200 && $type <= 207;
+    }
+
+    public function generateDeterministicSsrc(string $ipPort): int
+    {
+        if (isset($this->cacheKeys[$ipPort])) {
+            return $this->cacheKeys[$ipPort];
+        }
+        if (!cache::get('local_ip')) {
+            cache::set('local_ip', network::getLocalIpv6());
+        }
 
 
+        // Hash SHA-1 da string IP:porta (gera 40 caracteres hex)
+        $hash = sha1($ipPort . cache::get('local_ip'));
 
+        // Pegar os primeiros 8 caracteres hex (32 bits)
+        $hex = substr($hash, 0, 8);
 
+        // Converter para inteiro (0 a 0xFFFFFFFF)
+        $ssrc = (int)hexdec($hex);
 
+        // Garantir que está dentro do range de 32 bits
+        $result = $ssrc & 0xFFFFFFFF;
+        if (!cache::exists('ssrcs')) cache::set('ssrcs', []);
+        if (!in_array($result, cache::get('ssrcs'))) {
+            cache::join('ssrcs', $result);
+        }
 
+        $this->cacheKeys[$ipPort] = $result;
+        return $result;
+    }
+
+    /** @param array<string,mixed>|null $member */
+    private function resolveRxCodecNameForMember(int $pt, ?array $member): ?string
+    {
+        if (is_array($member)) {
+            $mapped = $this->codecNameFromMapper((array)($member['rxCodecMapper'] ?? []), $pt);
+            if ($mapped !== null) {
+                return $mapped;
+            }
+        }
+        return $this->resolveCodecNameFromPt($pt);
+    }
+
+    /** @param array<int,string> $mapper */
+    private function codecNameFromMapper(array $mapper, int $pt): ?string
+    {
+        if (!array_key_exists($pt, $mapper)) {
+            return null;
+        }
+        return $this->parseCodecMapping((string)$mapper[$pt])['codec'];
+    }
+
+    /** @return array{mapping:string,codec:?string,frequency:?int} */
+    private function parseCodecMapping(string $mapping): array
+    {
+        // Read the current mapper entry on every lookup, then cache only its
+        // immutable string value. Direct edits, removals and member replacement
+        // cannot reuse a result from a different mapping or bypass fallbacks.
+        if (isset($this->parsedCodecMappings[$mapping])) {
+            return $this->parsedCodecMappings[$mapping];
+        }
+
+        $separator = strpos($mapping, '/');
+        $codec = trim($separator === false ? $mapping : substr($mapping, 0, $separator));
+        $frequency = 0;
+        if ($separator !== false) {
+            $start = $separator + 1;
+            $end = strpos($mapping, '/', $start);
+            $frequency = (int)($end === false
+                ? substr($mapping, $start)
+                : substr($mapping, $start, $end - $start));
+        }
+
+        return $this->parsedCodecMappings[$mapping] = [
+            'mapping' => $mapping,
+            'codec' => $codec === '' ? null : $codec,
+            'frequency' => $frequency > 0 ? $frequency : null,
+        ];
+    }
+
+    /** @internal Explicit global receive mapping. Each missing field still uses its own fallback.
+     * @return array{mapping:string,codec:?string,frequency:?int}|null
+     */
+    public function getExplicitRxMapping(int $pt): ?array
+    {
+        $mapper = $this->rxCodecMapper !== [] ? $this->rxCodecMapper : $this->codecMapper;
+        $entry = $mapper[$pt] ?? null;
+        return is_string($entry) ? $this->parseCodecMapping($entry) : null;
+    }
+
+    public function resolveCodecNameFromPt(int $pt): ?string
+    {
+        $mapper = $this->rxCodecMapper !== [] ? $this->rxCodecMapper : $this->codecMapper;
+        $mapped = $this->codecNameFromMapper($mapper, $pt);
+        if ($mapped !== null) {
+            return $mapped;
+        }
+
+        // `ptCodecs` remains a legacy registry. Directional SDP maps take
+        // precedence whenever present, including for static PT numbers.
+        if ($this->rxCodecMapper === [] && isset($this->ptCodecs[$pt])) {
+            return $this->ptCodecs[$pt];
+        }
+
+        return $this->codecNameFromMapper(self::RTP_AVP_STATIC_CODECS, $pt);
+    }
+
+    /** @param array<string,mixed>|null $member */
+    private function resolveRxFrequencyForMember(int $pt, ?array $member): int
+    {
+        if (is_array($member)) {
+            $mapped = $this->frequencyFromMapper((array)($member['rxCodecMapper'] ?? []), $pt);
+            if ($mapped !== null) {
+                return $mapped;
+            }
+        }
+        return $this->resolveFrequencyFromPt($pt);
+    }
+
+    /** @param array<int,string> $mapper */
+    private function frequencyFromMapper(array $mapper, int $pt): ?int
+    {
+        if (!array_key_exists($pt, $mapper)) {
+            return null;
+        }
+        return $this->parseCodecMapping((string)$mapper[$pt])['frequency'];
+    }
+
+    public function resolveFrequencyFromPt(int $pt): int
+    {
+        $mapper = $this->rxCodecMapper !== [] ? $this->rxCodecMapper : $this->codecMapper;
+        $mapped = $this->frequencyFromMapper($mapper, $pt);
+        if ($mapped !== null) {
+            return $mapped;
+        }
+
+        if ($this->rxCodecMapper === [] && isset($this->ptFrequencies[$pt])) {
+            return $this->ptFrequencies[$pt];
+        }
+
+        return $this->frequencyFromMapper(self::RTP_AVP_STATIC_CODECS, $pt) ?? 8000;
+    }
 
     public function isMember(string $id): bool
     {
@@ -1351,7 +1424,7 @@ class MediaChannel
         $ptimeExplicit = array_key_exists('ptime', $peer) && $peer['ptime'] !== null;
         $ptimeMs = $ptimeExplicit ? (int)$peer['ptime'] : $this->packetTimeMs;
         if ($ptimeMs <= 0) {
-            throw new \InvalidArgumentException('Packet time do membro deve ser maior que 0');
+            throw new InvalidArgumentException('Packet time do membro deve ser maior que 0');
         }
         $this->validatePacketTimeForCodec($ptimeMs, $codec);
 
@@ -1378,11 +1451,11 @@ class MediaChannel
         if ($codec === 'OPUS') {
             /** @var opusChannel $opus */
             foreach ([$peer['opusEncoder'], $peer['opusDecoder']] as $opus) {
-               //$opus->setComplexity(8);
-               //$opus->setSignalVoice(false);
-               $opus->setDTX(true);
-               //$opus->setVBR(true);
-               //$opus->setBitrate(24000);
+                //$opus->setComplexity(8);
+                //$opus->setSignalVoice(false);
+                $opus->setDTX(true);
+                //$opus->setVBR(true);
+                //$opus->setBitrate(24000);
             }
         }
 
@@ -1394,7 +1467,7 @@ class MediaChannel
         $peer['pcmAccumulator'] = '';
         $peer['relayPcmBuffer'] = new ByteBuffer(4096);
         $peer['relayFrameBytes'] = $peer['rtpChannel']->samplesPerPacket * $nc * 2;
-        $peer['relayWake'] = new \Swoole\Coroutine\Channel(1);
+        $peer['relayWake'] = new Channel(1);
         $peer['channels'] = $nc;
         if ($codec === 'G729') {
             $peer['bcg729Channel'] = new bcg729Channel();
@@ -1412,572 +1485,6 @@ class MediaChannel
         if (in_array((string)($peer['leg'] ?? ''), ['a', 'b'], true)) {
             $this->legMemberIds[(string)$peer['leg']] = $id;
         }
-    }
-
-    private function processVAD(string $pcmData, ...$extra): void
-    {
-        if (!$this->vadEnabled) {
-            return;
-        }
-        $energy = volumeAverage($pcmData);
-        $idFrom = $extra[0] ?? $this->callId;
-        $frequency = (int)($extra[1] ?? $this->members[$idFrom]['frequency'] ?? 0);
-        $channels = (int)($extra[2] ?? $this->members[$idFrom]['channels'] ?? 0);
-        $frameDuration = $this->packetTimeMs / 1000;
-        if ($frequency > 0 && $channels > 0 && (strlen($pcmData) % (2 * $channels)) === 0) {
-            $frameDuration = (strlen($pcmData) / (2 * $channels)) / $frequency;
-        }
-        if ($this->audioMetricsEnabled) {
-            $this->audioMetrics['avg_energy'] = $this->audioMetrics['avg_energy'] * 0.9 + $energy * 0.1;
-        }
-        $wasActive = $this->isVoiceActive;
-        if ($energy > $this->vadRegistrationThreshold) {
-            if (!isset($this->registeredIds[$idFrom])) {
-                $this->registeredIds[$idFrom] = true;
-            }
-            $this->lastVadActivity[$idFrom] = microtime(true);
-        }
-        if ($energy > $this->vadThreshold) {
-            $this->isVoiceActive = true;
-            // Mantém os 400 ms legados (20 frames de 20 ms) mesmo quando a
-            // origem usa outro ptime ou entrega PCM com duração diferente.
-            $legacyHangoverSeconds = ($this->vadHangoverFrames * self::DEFAULT_PACKET_TIME_MS) / 1000;
-            $this->vadCurrentHangover = max(1, (int)ceil($legacyHangoverSeconds / $frameDuration));
-        } else if ($this->vadCurrentHangover > 0) {
-            $this->vadCurrentHangover--;
-            $this->isVoiceActive = true;
-        } else {
-            $this->isVoiceActive = false;
-        }
-        if ($wasActive !== $this->isVoiceActive) {
-            if (is_callable($this->onVadChangeCallable)) {
-                go($this->onVadChangeCallable, $this->isVoiceActive, $energy, $extra[0]);
-            }
-        }
-        if ($this->audioMetricsEnabled) {
-            if ($this->isVoiceActive) {
-                $this->audioMetrics['voice_time'] += $frameDuration;
-            } else {
-                $this->audioMetrics['silence_time'] += $frameDuration;
-            }
-        }
-    }
-
-    /**
-     * Habilita ou desabilita a coleta de métricas de áudio.
-     *
-     * Ao desabilitar, os valores já coletados são preservados e o estado
-     * temporário de perda/jitter é liberado. Ao reabilitar, perda e jitter
-     * voltam a ser calculados a partir do próximo pacote RTP.
-     */
-    public function setAudioMetricsEnabled(bool $enabled): void
-    {
-        if ($this->audioMetricsEnabled === $enabled) {
-            return;
-        }
-
-        $this->audioMetricsEnabled = $enabled;
-        $this->rtpStats = [];
-    }
-
-    public function getAudioMetrics(): array
-    {
-        $metrics = $this->audioMetrics;
-        if ($this->metricJitterFrequency > 0) {
-            $metrics['jitter_ms'] = $metrics['jitter'] * (1000.0 / $this->metricJitterFrequency);
-        }
-        return $metrics;
-    }
-
-    public bool $dtmfInUse = false;
-
-    public function send2833(string $digit): void
-    {
-        if ($this->socket->isClosed()) {
-            return;
-        }
-
-        if (empty($this->members)) {
-            return;
-        }
-
-        $event = match (strtoupper($digit)) {
-            '0' => 0,
-            '1' => 1,
-            '2' => 2,
-            '3' => 3,
-            '4' => 4,
-            '5' => 5,
-            '6' => 6,
-            '7' => 7,
-            '8' => 8,
-            '9' => 9,
-            '*' => 10,
-            '#' => 11,
-            'A' => 12,
-            'B' => 13,
-            'C' => 14,
-            'D' => 15,
-            default => null,
-        };
-
-        if ($event === null) {
-            cli::pcl("[DTMF] Dígito inválido: {$digit}", "bold_red");
-            return;
-        }
-
-        // Snapshot das chaves dos membros para iterar de forma estável.
-        $memberKeys = array_keys($this->members);
-
-        // Envio SÍNCRONO (sem coroutine separada): garante que múltiplos dígitos
-        // enviados em sequência cheguem na ORDEM correta. Os Coroutine::sleep()
-        // abaixo apenas cedem o controle para o agendador (o loop de mídia roda
-        // em outra coroutine), portanto não bloqueiam o áudio. Enquanto o tom é
-        // transmitido, a flag dtmfInUse suspende o relay de áudio para não
-        // sobrepor pacotes na mesma SSRC (causa de chiado e perda de pacotes).
-        try {
-            $this->dtmfInUse = true;
-
-            // RFC 4733: volume=10 e duração total de 160ms (1280 samples@8kHz).
-            // O intervalo e o avanço por pacote seguem o ptime de cada destino.
-            // 160ms é mais compatível com a maioria dos endpoints SIP/PJSIP e evita
-            // que o evento se arraste por tempo demais em relação a outros clientes.
-            $volume = 10;
-            $endRetransmits = 3;
-            $durationMs = 160;
-
-            foreach ($memberKeys as $key) {
-                $member = $this->members[$key] ?? null;
-                if ($member === null) {
-                    continue;
-                }
-
-                $ip = $member['address'] ?? null;
-                $port = $member['port'] ?? null;
-                if (empty($ip) || empty($port)) {
-                    continue;
-                }
-
-                $rtpChannel = $member['rtpChannel'] ?? null;
-                if (!$rtpChannel instanceof rtpChannel) {
-                    continue;
-                }
-
-                $ptimeMs = $rtpChannel->packetTimeMs;
-                $memberFrequency = max(1, (int)($member['frequency'] ?? $rtpChannel->sampleRate));
-                $ptTelephoneEvent = $this->findTelephoneEventPt($memberFrequency);
-                $eventClockRate = (int)($this->ptFrequencies[$ptTelephoneEvent] ?? 8000);
-                $finalDurationSamples = max(1, (int)round(($eventClockRate * $durationMs) / 1000));
-                $stepSamples = max(1, (int)round(($eventClockRate * $ptimeMs) / 1000));
-                $steps = max(1, (int)ceil($finalDurationSamples / $stepSamples));
-                $rtpChannel->setNewPtDTMF($ptTelephoneEvent);
-
-                // Timestamp do evento fixo em todos os pacotes do mesmo dígito (RFC 4733)
-                $eventTs = (int)$rtpChannel->timestamp;
-
-                // Pacotes de progresso do evento
-                for ($i = 1; $i <= $steps; $i++) {
-                    if ($this->socket->isClosed()) {
-                        return;
-                    }
-
-                    $duration = $i * $stepSamples;
-                    if ($duration > $finalDurationSamples) {
-                        $duration = $finalDurationSamples;
-                    }
-
-                    $isFirst = ($i === 1);
-                    $isLast = ($duration >= $finalDurationSamples);
-
-                    // Byte 2 do payload: bit 7 = E (não setar aqui); bits 0..5 = volume
-                    $payload = pack('CCn', $event, $volume & 0x3F, $duration);
-
-                    $packet = $rtpChannel->buildDtmfForwardPacket($payload, $eventTs, $isFirst);
-                    $this->socket->sendto($ip, $port, $packet);
-
-                    // Dorme entre os pacotes, exceto depois do último "progresso"
-                    if (!$isLast) {
-                        Coroutine::sleep($ptimeMs / 1000);
-                    }
-                }
-
-                // Retransmite o último pacote com E-bit 3 vezes
-                $payloadEnd = pack('CCn', $event, 0x80 | ($volume & 0x3F), $finalDurationSamples);
-
-                for ($r = 0; $r < $endRetransmits; $r++) {
-                    if ($this->socket->isClosed()) {
-                        return;
-                    }
-
-                    $packet = $rtpChannel->buildDtmfForwardPacket($payloadEnd, $eventTs, false);
-                    $this->socket->sendto($ip, $port, $packet);
-
-                    if ($r < $endRetransmits - 1) {
-                        Coroutine::sleep($ptimeMs / 1000);
-                    }
-                }
-
-                // Mantém a timeline de áudio contínua após o evento DTMF
-                $audioDurationSamples = (int)round(($rtpChannel->sampleRate * $durationMs) / 1000);
-                $rtpChannel->advanceTimestampBySamples($audioDurationSamples);
-            }
-        } catch (\Throwable $e) {
-            // silencioso: não interrompe o fluxo de áudio da chamada
-        } finally {
-            $this->dtmfInUse = false;
-        }
-    }
-
-    private function checkVadTimeouts(): bool
-    {
-        $currentTime = microtime(true);
-        foreach ($this->registeredIds as $idFrom => $registered) {
-            if (!$registered) {
-                continue;
-            }
-            $lastActivity = $this->lastVadActivity[$idFrom] ?? 0;
-            if ($currentTime - $lastActivity > $this->vadTimeoutSeconds) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private function sendSilenceProbeToMembers(float $currentTime): void
-    {
-        if (empty($this->members)) {
-            return;
-        }
-
-        if (($currentTime - $this->lastSilenceProbeAt) < $this->silenceProbeInterval) {
-            return;
-        }
-
-        $this->lastSilenceProbeAt = $currentTime;
-
-        foreach ($this->members as $idMember => $member) {
-            $memberLeg = strtolower((string)($member['leg'] ?? ''));
-            if ($memberLeg !== '' && isset($this->injectedLegs[$memberLeg])) {
-                continue;
-            }
-            if (empty($member['address']) || empty($member['port'])) {
-                continue;
-            }
-
-            if (!isset($member['rtpChannel'])) {
-                continue;
-            }
-
-            try {
-                $this->queuePcmForMember($idMember, $this->makeSilencePcmForMember($idMember), false);
-            } catch (\Throwable $e) {
-            }
-        }
-    }
-
-    public function setLegInjectionActive(string $leg, bool $active): void
-    {
-        $leg = strtolower(trim($leg));
-        if (!in_array($leg, ['a', 'b'], true)) {
-            return;
-        }
-        if ($active) {
-            $this->injectedLegs[$leg] = true;
-            foreach ($this->members as $member) {
-                if (strtolower((string)($member['leg'] ?? '')) === $leg && isset($member['rtpChannel'])) {
-                    $member['rtpChannel']->setMarkerBit(true);
-                }
-            }
-        } else {
-            unset($this->injectedLegs[$leg]);
-        }
-    }
-
-    /**
-     * Injects arbitrary signed 16-bit little-endian PCM into a negotiated leg.
-     * The caller does not need to slice frames: incomplete PCM is accumulated and
-     * oversized PCM emits every complete RTP allowed by the member's ptime.
-     * Encoding and RTP state stay owned by the member's existing rtpChannel.
-     *
-     * @return array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}|null
-     */
-    public function sendPcmToLeg(string $leg, string $pcm, int $sourceFrequency, int $sourceChannels = 1): ?array
-    {
-        $sent = $this->pushPcmToLeg($leg, $pcm, $sourceFrequency, $sourceChannels);
-        return $sent === null || $sent === [] ? null : $sent[array_key_last($sent)];
-    }
-
-    /** @return list<array<string,int|string>>|null Null means the leg is unavailable; [] means accepted and buffered. */
-    public function pushPcmToLeg(string $leg, string $pcm, int $sourceFrequency, int $sourceChannels = 1): ?array
-    {
-        $leg = strtolower(trim($leg));
-        if (!$this->active || !in_array($leg, ['a', 'b'], true) || $sourceFrequency <= 0
-            || !in_array($sourceChannels, [1, 2], true)) {
-            return null;
-        }
-        $id = $this->readyMemberIdForLeg($leg);
-        if ($id === null) return null;
-        $converted = $this->convertPcmForMember($id, $pcm, $sourceFrequency, $sourceChannels, $leg, true);
-        return $this->queuePcmForMember($id, $converted);
-    }
-
-    /** Finish a normal injection. A final partial ptime is padded with silence. */
-    public function finishPcmToLeg(string $leg): ?array
-    {
-        $leg = strtolower(trim($leg));
-        $converter = $this->injectionPcmStreams[$leg] ?? null;
-        unset($this->injectionPcmStreams[$leg]);
-        $id = $this->readyMemberIdForLeg($leg);
-        if ($id === null) return null;
-        $tail = $converter?->finish() ?? '';
-        $sent = $this->queuePcmForMember($id, $tail);
-        $channel = $this->members[$id]['rtpChannel'];
-        $format = $this->pcmFormatForMember($id);
-        $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
-        $residual = (string)($this->members[$id]['pcmAccumulator'] ?? '');
-        if ($residual !== '') {
-            $sent = array_merge($sent, $this->queuePcmForMember($id,
-                str_repeat("\0", $frameBytes - strlen($residual))));
-        }
-        return $sent;
-    }
-
-    public function cancelPcmToLeg(string $leg): void
-    {
-        $leg = strtolower(trim($leg));
-        unset($this->injectionPcmStreams[$leg]);
-        $id = $this->readyMemberIdForLeg($leg);
-        if ($id !== null) $this->members[$id]['pcmAccumulator'] = '';
-    }
-
-    private function readyMemberIdForLeg(string $leg): ?string
-    {
-        if (!in_array($leg, ['a', 'b'], true)) return null;
-        $id = $this->legMemberIds[$leg] ?? '';
-        if ($id !== '' && ($this->members[$id]['rtpChannel'] ?? null) instanceof rtpChannel) return $id;
-        foreach ($this->members as $id => $member) {
-            if (strtolower((string)($member['leg'] ?? '')) === $leg
-                && ($member['rtpChannel'] ?? null) instanceof rtpChannel) return $id;
-        }
-        return null;
-    }
-
-    /** @return array{frequency:int,channels:int} */
-    private function pcmFormatForMember(string $id): array
-    {
-        $member = $this->members[$id] ?? null;
-        if (!is_array($member)) {
-            throw new \RuntimeException('playback_member_not_found');
-        }
-
-        $codec = (string)($member['codec'] ?? '');
-        $frequency = (int)($member['frequency'] ?? 8000);
-        $channels = (int)($member['channels'] ?? 1);
-        $cached = $this->memberPcmFormats[$id] ?? null;
-        // Members are public: validate all inputs even when changed directly,
-        // rather than relying only on addMember()/setPacketTime() invalidation.
-        // Ptime/frame size are deliberately not cached here: callers use the
-        // current rtpChannel samplesPerPacket when calculating frame bytes.
-        if ($cached !== null && $cached['codec'] === $codec
-            && $cached['frequency'] === $frequency && $cached['channels'] === $channels) {
-            return $cached['format'];
-        }
-
-        $format = in_array(strtoupper($codec), ['PCMA', 'PCMU', 'G729', 'GSM'], true)
-            ? ['frequency' => 8000, 'channels' => 1]
-            : ['frequency' => max(1, $frequency), 'channels' => max(1, $channels)];
-        $this->memberPcmFormats[$id] = [
-            'codec' => $codec,
-            'frequency' => $frequency,
-            'channels' => $channels,
-            'format' => $format,
-        ];
-        return $format;
-    }
-
-    private function convertPcmForMember(string $id, string $pcm, int $sourceFrequency, int $sourceChannels,
-                                         string $sourceKey, bool $injection): string
-    {
-        if ($sourceFrequency <= 0 || $sourceChannels <= 0) {
-            throw new \RuntimeException('playback_pcm_invalid');
-        }
-        if ((strlen($pcm) % (2 * $sourceChannels)) !== 0) {
-            throw new \RuntimeException('playback_pcm_alignment_invalid');
-        }
-
-        $format = $this->pcmFormatForMember($id);
-        if ($sourceFrequency === $format['frequency'] && $sourceChannels === $format['channels']) {
-            if ($injection) unset($this->injectionPcmStreams[$sourceKey]);
-            elseif ($this->relayPcmStreams !== []) {
-                unset($this->relayPcmStreams[$sourceKey . '>' . $this->logicalMemberKey($id)]);
-            }
-            return $pcm;
-        }
-
-
-
-
-
-
-        $key = $injection ? $sourceKey : $sourceKey . '>' . $this->logicalMemberKey($id);
-        $streams = &$this->{$injection ? 'injectionPcmStreams' : 'relayPcmStreams'};
-        $stream = $streams[$key] ?? null;
-        if (!$stream instanceof PcmStreamConverter
-            || $stream->sourceRate !== $sourceFrequency || $stream->sourceChannels !== $sourceChannels
-            || $stream->targetRate !== $format['frequency'] || $stream->targetChannels !== $format['channels']) {
-            $stream = new PcmStreamConverter($sourceFrequency, $sourceChannels, $format['frequency'], $format['channels']);
-            $streams[$key] = $stream;
-        }
-        return $stream->push($pcm);
-    }
-
-    private function logicalMemberKey(string $id): string
-    {
-        $leg = strtolower((string)($this->members[$id]['leg'] ?? ''));
-        return in_array($leg, ['a', 'b'], true) ? $leg : $id;
-    }
-
-    /**
-     * Internal silence probes can skip metadata; public injection keeps the
-     * default list of metadata for every emitted frame.
-     *
-     * @return list<array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}>
-     */
-    private function queuePcmForMember(string $id, string $pcm, bool $withMetadata = true): array
-    {
-        if (!isset($this->members[$id]) || !is_array($this->members[$id])) {
-            throw new \RuntimeException('playback_rtp_channel_not_found');
-        }
-        $channel = $this->members[$id]['rtpChannel'] ?? null;
-        if (!$channel instanceof rtpChannel) {
-            throw new \RuntimeException('playback_rtp_channel_not_found');
-        }
-
-        $format = $this->pcmFormatForMember($id);
-        $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
-        if ($frameBytes <= 0) {
-            throw new \RuntimeException('playback_frame_size_invalid');
-        }
-
-        $this->members[$id]['ptime'] = $channel->packetTimeMs;
-        $this->members[$id]['samplesPerPacket'] = $channel->samplesPerPacket;
-        $this->members[$id]['pcmAccumulator'] = (string)($this->members[$id]['pcmAccumulator'] ?? '');
-        $this->members[$id]['pcmAccumulator'] .= $pcm;
-
-        $sent = [];
-        while (($availableBytes = strlen($this->members[$id]['pcmAccumulator'])) >= $frameBytes) {
-            if ($availableBytes === $frameBytes) {
-                $frame = $this->members[$id]['pcmAccumulator'];
-                $this->members[$id]['pcmAccumulator'] = '';
-            } else {
-                $frame = substr($this->members[$id]['pcmAccumulator'], 0, $frameBytes);
-                $this->members[$id]['pcmAccumulator'] = substr($this->members[$id]['pcmAccumulator'], $frameBytes);
-            }
-
-            // Publish consumption before sendto(), which can yield or throw.
-            $metadata = $this->sendPcmFrameForMember($id, $channel, $frame, $withMetadata);
-            if ($withMetadata) {
-                $sent[] = $metadata;
-            }
-        }
-
-        return $sent;
-    }
-
-
-
-    private function startRelayPacerForMember(string $id): void
-    {
-        if (!$this->active || !isset($this->members[$id]) || isset($this->relayPacerRunning[$id])) {
-            return;
-        }
-
-        $this->relayPacerRunning[$id] = true;
-        Coroutine::create(function () use ($id): void {
-            try {
-                while ($this->active && isset($this->members[$id])) {
-                    $channel = $this->members[$id]['rtpChannel'] ?? null;
-                    if (!$channel instanceof rtpChannel) {
-                        return;
-                    }
-                    $format = $this->pcmFormatForMember($id);
-                    $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
-                    $buffer = $this->relayBufferForMember($id);
-                    if ($frameBytes <= 0 || !$buffer->has($frameBytes)) {
-                        return;
-                    }
-
-                    $intervalNs = $channel->packetTimeMs * 1_000_000;
-                    $nowNs = hrtime(true);
-                    $nextSendAtNs = $this->relayNextSendAtNs[$id] ?? $nowNs;
-                    if ($nextSendAtNs < ($nowNs - $intervalNs)) {
-                        // Atraso maior que um ptime nunca é compensado com rajada.
-                        $nextSendAtNs = $nowNs;
-                    }
-                    $remainingNs = $nextSendAtNs - $nowNs;
-                    if ($remainingNs > 0) {
-                        Coroutine::sleep(max(0.001, $remainingNs / 1_000_000_000));
-                    }
-
-                    if (!$this->active || !isset($this->members[$id]) || !$buffer->has($frameBytes)) {
-                        return;
-                    }
-                    $actualSendAtNs = hrtime(true);
-                    $lateNs = max(0, $actualSendAtNs - $nextSendAtNs);
-                    if ($lateNs >= 2_000_000) {
-                        $this->relayMetrics[$id]['late_packets']++;
-                    }
-                    $this->relayMetrics[$id]['max_late_ms'] = max(
-                        (float)$this->relayMetrics[$id]['max_late_ms'],
-                        $lateNs / 1_000_000,
-                    );
-
-                    $frame = $buffer->pop($frameBytes);
-                    $this->recordRelayInterval($id, $actualSendAtNs, $channel->packetTimeMs);
-                    $this->sendPcmFrameForMember($id, $channel, $frame, false);
-                    $this->relayMetrics[$id]['packets_sent']++;
-                    $completedAtNs = hrtime(true);
-                    // Compensa apenas o jitter pequeno do scheduler. Um atraso
-                    // relevante, inclusive dentro do envio, reinicia a cadência.
-                    $this->relayNextSendAtNs[$id] = $lateNs <= intdiv($intervalNs, 2)
-                    && ($completedAtNs - $actualSendAtNs) <= intdiv($intervalNs, 2)
-                        ? $nextSendAtNs + $intervalNs
-                        : $completedAtNs + $intervalNs;
-                }
-            } catch (Throwable $e) {
-                if ($this->debugEnabled) {
-                    cli::pcl("{$this->callId} MediaChannel relay pacer {$id}: {$e->getMessage()}", 'red');
-                }
-            } finally {
-                unset($this->relayPacerRunning[$id]);
-            }
-        });
-    }
-
-    private function relayBufferForMember(string $id): ByteBuffer
-    {
-        $buffer = $this->members[$id]['relayPcmBuffer'] ?? null;
-        if ($buffer instanceof ByteBuffer) {
-            return $buffer;
-        }
-
-        $buffer = new ByteBuffer(4096);
-        $legacy = (string)($this->members[$id]['relayPcmAccumulator'] ?? '');
-        if ($legacy !== '') {
-            $buffer->append($legacy);
-        }
-        $this->members[$id]['relayPcmBuffer'] = $buffer;
-        unset($this->members[$id]['relayPcmAccumulator']);
-        return $buffer;
-    }
-
-    private function clearRelayBufferForMember(string $id): void
-    {
-        $buffer = $this->members[$id]['relayPcmBuffer'] ?? null;
-        if ($buffer instanceof ByteBuffer) {
-            $buffer->clear();
-        }
-        unset($this->members[$id]['relayPcmAccumulator']);
     }
 
     private function initializeRelayMetrics(string $id, rtpChannel $channel): void
@@ -2005,384 +1512,67 @@ class MediaChannel
         $this->relayMetrics[$id]['codec'] = strtoupper((string)($this->members[$id]['codec'] ?? ''));
     }
 
-    private function recordRelayInterval(string $id, int $sentAtNs, int $ptimeMs): void
+    /**
+     * Faz forward de pacotes DTMF (telephone-event) para todos os membros
+     * Mantém o timestamp original do evento DTMF e ajusta o PT conforme necessário
+     *
+     * @param rtpc $rtpc Pacote RTP original com evento DTMF
+     * @param array $peer Informações do peer de origem ['address' => string, 'port' => int]
+     * @param string $idFrom Identificador do membro de origem (address:port)
+     * @param array $destinationChannels Array de canais RTP por destino (passado por referência)
+     */
+    private function forwardDtmfToMembers(rtpc $rtpc, array $peer, string $idFrom): void
     {
-        $metrics = &$this->relayMetrics[$id];
-        $lastSentAtNs = (int)($metrics['last_send_at_ns'] ?? 0);
-        if ($lastSentAtNs > 0) {
-            $intervalMs = ($sentAtNs - $lastSentAtNs) / 1_000_000;
-            $metrics['interval_samples']++;
-            $metrics['interval_error_ms_sum'] += abs($intervalMs - $ptimeMs);
-            $minimum = (float)$metrics['min_interval_ms'];
-            $metrics['min_interval_ms'] = $minimum === 0.0
-                ? $intervalMs
-                : min($minimum, $intervalMs);
-            $metrics['max_interval_ms'] = max(
-                (float)$metrics['max_interval_ms'],
-                $intervalMs,
+        $payload = $rtpc->payloadRaw;
+
+        if (strlen($payload) >= 4) {
+            $event = ord($payload[0]);
+            $e_r_volume = ord($payload[1]);
+            $end = ($e_r_volume & 0x80) >> 7;
+            $volume = $e_r_volume & 0x3F;
+
+            $duration = (ord($payload[2]) << 8) | ord($payload[3]);
+        } else {
+            cli::pcl("Invalid DTMF payload length: " . strlen($payload), 'red');
+            return;
+        }
+
+
+        foreach ($this->members as $targetId => $info) {
+            if ($targetId === $idFrom) {
+                continue;
+            }
+            $isFirstPacket = ($rtpc->marker === 1);
+            //if ($isFirstPacket) cli::pcl("DTMF: {$event} {$volume} {$duration} {$end} {$targetId}", 'bold_green');
+
+
+            //
+
+
+            $frequencyMember = $this->ptCodecsFrequency[$info['codec']] ?? 8000;
+
+            // Encontrar o PT correto do telephone-event para este destino
+            $telephoneEventPt = $this->findTelephoneEventPt($frequencyMember);
+
+            // Configurar o PT do telephone-event no canal de destino
+            $this->members[$targetId]['rtpChannel']->setNewPtDTMF($telephoneEventPt);
+
+
+            // Construir e enviar pacote DTMF mantendo a timeline própria do canal de destino.
+            // Usar o timestamp do remetente quebra a continuidade RTP no destino, gerando
+            // "Jitter buffer empty / lost frames". Aqui o timestamp do evento é congelado na
+            // timeline de áudio atual do canal e avançado pela duração ao final do evento.
+            $this->relayDtmfPayloadForMember(
+                $targetId,
+                $rtpc,
+                $event,
+                $volume,
+                $duration,
+                $isFirstPacket,
+                $end === 1
             );
         }
-        $metrics['last_send_at_ns'] = $sentAtNs;
     }
-
-    /** @return array<string,array<string,int|float|string>> */
-    public function getRelayMetrics(): array
-    {
-        $result = [];
-        foreach ($this->relayMetrics as $id => $metrics) {
-            $samples = (int)$metrics['interval_samples'];
-            $metrics['avg_interval_error_ms'] = $samples > 0
-                ? round((float)$metrics['interval_error_ms_sum'] / $samples, 3)
-                : 0.0;
-            $metrics['max_late_ms'] = round((float)$metrics['max_late_ms'], 3);
-            $metrics['min_interval_ms'] = round((float)$metrics['min_interval_ms'], 3);
-            $metrics['max_interval_ms'] = round((float)$metrics['max_interval_ms'], 3);
-            unset($metrics['interval_error_ms_sum'], $metrics['last_send_at_ns']);
-            $leg = (string)($metrics['leg'] ?: $id);
-            $result[$leg] = $metrics;
-        }
-        return $result;
-    }
-
-
-    private function encodeGsmFrameForMember(string $id, string $pcmFrame): string
-    {
-        $encoder = $this->members[$id]['gsmEncoder'] ?? null;
-        $pcmBytes = strlen($pcmFrame);
-        if (!$encoder instanceof gsmChannel) {
-            throw new \RuntimeException('playback_gsm_encoder_not_found');
-        }
-        if ($pcmBytes === 0 || ($pcmBytes % self::GSM_PCM_BYTES_PER_FRAME) !== 0) {
-            throw new \RuntimeException('playback_gsm_frame_invalid');
-        }
-
-        $payload = $encoder->encode($pcmFrame);
-        $expectedBytes = intdiv($pcmBytes, self::GSM_PCM_BYTES_PER_FRAME) * self::GSM_BYTES_PER_FRAME;
-        if ($payload === false || strlen($payload) !== $expectedBytes) {
-            throw new \RuntimeException('playback_gsm_encode_failed');
-        }
-        return $payload;
-    }
-
-    private function decodeGsmPayloadForMember(string $id, string $payload): string|false
-    {
-        $decoder = $this->members[$id]['gsmDecoder'] ?? null;
-        if (!$decoder instanceof gsmChannel || $payload === '' || (strlen($payload) % self::GSM_BYTES_PER_FRAME) !== 0) {
-            return false;
-        }
-
-        $pcm = $decoder->decode($payload);
-        $expectedBytes = intdiv(strlen($payload), self::GSM_BYTES_PER_FRAME) * self::GSM_PCM_BYTES_PER_FRAME;
-        if ($pcm === false || strlen($pcm) !== $expectedBytes) {
-            return false;
-        }
-        return $pcm;
-    }
-
-    private function encodeOpusFrameForMember(string $id, string $pcmFrame): string
-    {
-        $encoder = $this->members[$id]['opusEncoder'] ?? $this->members[$id]['opus'] ?? null;
-        if (!$encoder instanceof opusChannel) {
-            throw new \RuntimeException('playback_opus_encoder_not_found');
-        }
-        return $encoder->encode($pcmFrame);
-    }
-
-    private function encodeG729FrameForMember(string $id, string $pcmFrame): string
-    {
-        if (!isset($this->members[$id]['bcg729Channel']) || !$this->members[$id]['bcg729Channel'] instanceof bcg729Channel) {
-            $this->members[$id]['bcg729Channel'] = new bcg729Channel();
-        }
-        $pcmBytes = strlen($pcmFrame);
-        if (($pcmBytes % 160) !== 0) {
-            throw new \RuntimeException('playback_g729_frame_invalid');
-        }
-
-        $payload = '';
-        $encoder = $this->members[$id]['bcg729Channel'];
-        for ($offset = 0; $offset < $pcmBytes; $offset += 160) {
-            $payload .= $encoder->encode(substr($pcmFrame, $offset, 160));
-        }
-        return $payload;
-    }
-
-    /** @return array<string,mixed>|null */
-    public function memberByLeg(string $leg): ?array
-    {
-        $leg = strtolower(trim($leg));
-        if (!in_array($leg, ['a', 'b'], true)) {
-            return null;
-        }
-
-        $canonicalId = $this->legMemberIds[$leg] ?? '';
-        if ($canonicalId !== '' && isset($this->members[$canonicalId])) {
-            return $this->members[$canonicalId];
-        }
-
-        foreach ($this->members as $id => $member) {
-            if (strtolower((string)($member['leg'] ?? '')) === $leg) {
-                $this->legMemberIds[$leg] = $id;
-                return $member;
-            }
-        }
-
-        return null;
-    }
-
-    public function rebindMemberTransport(string $leg, string $address, int $port): bool
-    {
-        $leg = strtolower(trim($leg));
-        $address = trim($address);
-        if (!in_array($leg, ['a', 'b'], true) || $address === '' || $port <= 0) {
-            return false;
-        }
-
-        $current = $this->memberByLeg($leg);
-        if (!is_array($current)) {
-            return false;
-        }
-
-        $currentId = $this->legMemberIds[$leg] ?? '';
-        $newId = $address . ':' . $port;
-        if ($currentId === $newId && (string)($current['address'] ?? '') === $address && (int)($current['port'] ?? 0) === $port) {
-            return false;
-        }
-
-        $current['address'] = $address;
-        $current['port'] = $port;
-        $current['leg'] = $leg;
-
-        if ($currentId !== '' && isset($this->members[$currentId])) {
-            $this->retiredMemberEndpoints[$currentId] = true;
-            unset($this->members[$currentId]);
-            $current['relayWake']->close();
-        }
-        $current['relayWake'] = new \Swoole\Coroutine\Channel(1);
-        $this->members[$newId] = $current;
-        unset($this->memberPcmFormats[$currentId], $this->memberPcmFormats[$newId]);
-        unset($this->retiredMemberEndpoints[$newId]);
-        if ($currentId !== '' && isset($this->relayMetrics[$currentId])) {
-            $this->relayMetrics[$newId] = $this->relayMetrics[$currentId];
-            unset($this->relayMetrics[$currentId]);
-        }
-        $this->legMemberIds[$leg] = $newId;
-        foreach ($this->rtpChanMemberIds as $ssrc => $memberId) {
-            if ($memberId === $currentId) {
-                $this->rtpChanMemberIds[$ssrc] = $newId;
-            }
-        }
-
-        return true;
-    }
-
-    private function makeSilencePayloadForMember(array $member): ?string
-    {
-        $codec = strtoupper($member['codec'] ?? 'PCMA');
-        $frequency = (int)($member['frequency'] ?? 8000);
-        $samplesPerPacket = ($member['rtpChannel'] ?? null) instanceof rtpChannel
-            ? $member['rtpChannel']->samplesPerPacket
-            : $this->samplesForPacket($frequency, (int)($member['ptime'] ?? $this->packetTimeMs));
-
-        switch ($codec) {
-            case 'PCMA':
-                return str_repeat("\xD5", $samplesPerPacket);
-
-            case 'PCMU':
-                return str_repeat("\xFF", $samplesPerPacket);
-
-            case 'L16':
-            case 'PCM':
-                $channels = $member['channels'] ?? 1;
-                $samples = $samplesPerPacket * $channels;
-                return str_repeat("\x00\x00", $samples);
-
-            case 'OPUS':
-                $opus = $member['opusEncoder'] ?? $member['opus'] ?? null;
-                if (!$opus instanceof opusChannel) {
-                    return null;
-                }
-                $channels = max(1, (int)($member['channels'] ?? 1));
-                $pcm = str_repeat("\x00\x00", $samplesPerPacket * $channels);
-                return $opus->encode($pcm);
-
-            case 'G729':
-                if (!isset($member['bcg729Channel'])) {
-                    return null;
-                }
-                // G.729 trabalha com frames indivisíveis de 10ms (80 samples @ 8kHz).
-                if ($samplesPerPacket % 80 !== 0) {
-                    return null;
-                }
-                $pcm10ms = str_repeat("\x00\x00", 80);
-                $payload = '';
-                for ($frame = 0; $frame < intdiv($samplesPerPacket, 80); $frame++) {
-                    $payload .= $member['bcg729Channel']->encode($pcm10ms);
-                }
-                return $payload;
-
-            case 'GSM':
-                $encoder = $member['gsmEncoder'] ?? null;
-                if (!$encoder instanceof gsmChannel || $samplesPerPacket % 160 !== 0) {
-                    return null;
-                }
-                $pcm = str_repeat("\x00\x00", $samplesPerPacket);
-                $payload = $encoder->encode($pcm);
-                $expectedBytes = intdiv($samplesPerPacket, 160) * self::GSM_BYTES_PER_FRAME;
-                return $payload !== false && strlen($payload) === $expectedBytes ? $payload : null;
-
-            default:
-                return null;
-        }
-    }
-
-    private function makeSilencePcmForMember(string $id): string
-    {
-        $member = $this->members[$id] ?? null;
-        $channel = $member['rtpChannel'] ?? null;
-        if (!is_array($member) || !$channel instanceof rtpChannel) {
-            throw new \RuntimeException('silence_member_not_found');
-        }
-        $format = $this->pcmFormatForMember($id);
-        return str_repeat("\x00\x00", $channel->samplesPerPacket * $format['channels']);
-    }
-
-    private function samplesForPacket(int $frequency, ?int $ptimeMs = null): int
-    {
-        return max(1, (int)round(($frequency * ($ptimeMs ?? $this->packetTimeMs)) / 1000));
-    }
-
-    private function validatePacketTimeForCodec(int $ptimeMs, string $codec): void
-    {
-        if (strtoupper(trim($codec)) === 'GSM' && ($ptimeMs % self::GSM_FRAME_DURATION_MS) !== 0) {
-            throw new \InvalidArgumentException('Packet time de GSM deve ser múltiplo de 20 ms');
-        }
-    }
-
-    public function close(): void
-    {
-        $this->earlyMediaAcousticTap?->close('channel_closed');
-        $this->earlyMediaAcousticTap = null;
-        $this->receivedPcmForAcoustics = null;
-        $this->active = false;
-        // Wake the coroutine that owns recvfrom so it can close its socket.
-        // This keeps the longer idle timeout without delaying port release.
-        $this->socket->cancel(SWOOLE_EVENT_READ);
-        // cancel() resumes a suspended receiver synchronously. If no receiver
-        // exists (close before start, or close from its callback), close here.
-        if (!$this->socket->isClosed()) {
-            $this->socket->destroy();
-        }
-        foreach ($this->members as $member) {
-            $member['relayWake']->close();
-        }
-        // Teardown discards DSP history and residual PCM; it must never emit a FIR tail.
-        $this->relayPcmStreams = [];
-        $this->injectionPcmStreams = [];
-        $this->parsedCodecMappings = [];
-        $this->memberPcmFormats = [];
-
-        // RtpSession installs closures that capture itself. Clear them
-        // explicitly so MediaChannel -> callback -> RtpSession -> socket does
-        // not retain closed kernel FDs until an eventual cyclic-GC pass.
-        $this->onReceiveCallable = null;
-        $this->unknownEndpointCallable = null;
-        $this->onDtmfCallable = null;
-        $this->onVadChangeCallable = null;
-        $this->onRecordingCallable = null;
-        $this->onStartCallable = false;
-        $this->packetOnTimeoutCallable = false;
-
-        try {
-            if (!$this->eventSock->isClosed()) {
-                $this->eventSock->close();
-            }
-        } catch (\Throwable $e) {
-        }
-
-        // Limpa o blockChannel
-        if ($this->blockChannel) {
-            try {
-                // Consumir dados pendentes
-                while (!$this->blockChannel->isEmpty()) {
-                    $this->blockChannel->pop(0.001);
-                }
-                // Fechar o channel
-                $this->blockChannel->close();
-            } catch (\Throwable $e) {
-            }
-        }
-
-        // Limpa os canais opus
-        foreach ($this->openChannels as $channel) {
-            try {
-                if (is_a($channel, opusChannel::class)) {
-                    if (method_exists($channel, 'destroy')) {
-                        $channel->destroy();
-                    }
-                }
-            } catch (\Throwable $e) {
-            }
-        }
-
-        // Limpa os rtpChans
-        foreach ($this->rtpChans as $channel) {
-            try {
-                if (is_a($channel, rtpChannel::class)) {
-                    if (property_exists($channel, 'bcg729Channel')) {
-                        $channel->bcg729Channel->close();
-                    }
-                }
-            } catch (\Throwable $e) {
-            }
-        }
-
-        // Política de fechamento: PCM residual é descartado. Completar com silêncio
-        // enviaria áudio novo durante teardown e poderia atrasar/ultrapassar o BYE.
-        foreach ($this->members as $id => $member) {
-            try {
-                $destroyedOpus = [];
-                foreach (['opusEncoder', 'opusDecoder', 'opus'] as $opusKey) {
-                    $opus = $member[$opusKey] ?? null;
-                    if (!$opus instanceof opusChannel) {
-                        continue;
-                    }
-                    $objectId = spl_object_id($opus);
-                    if (!isset($destroyedOpus[$objectId]) && method_exists($opus, 'destroy')) {
-                        $opus->destroy();
-                        $destroyedOpus[$objectId] = true;
-                    }
-                }
-                if (($member['bcg729Channel'] ?? null) instanceof bcg729Channel) {
-                    $member['bcg729Channel']->close();
-                }
-                foreach (['gsmEncoder', 'gsmDecoder'] as $gsmKey) {
-                    $gsm = $member[$gsmKey] ?? null;
-                    if ($gsm instanceof gsmChannel) {
-                        $gsm->close();
-                    }
-                }
-                $this->members[$id]['pcmAccumulator'] = '';
-                $this->clearRelayBufferForMember($id);
-                if (isset($member['rtpChannel'])) {
-                    unset($member['rtpChannel']);
-                }
-            } catch (\Throwable $e) {
-            }
-        }
-
-        // Limpa arrays
-        $this->members = [];
-        $this->injectedLegs = [];
-        $this->relayPacerRunning = [];
-        $this->relayNextSendAtNs = [];
-        $this->relayMetrics = [];
-        $this->rtpChans = [];
-        $this->rtpChanMemberIds = [];
-        $this->openChannels = [];
-
-//        cli::pcl("MediaChannel fechado Call-ID: {$this->callId}", 'green');
-    }
-
 
     /**
      * Encontra o PT correto do telephone-event para uma frequência específica
@@ -2407,70 +1597,65 @@ class MediaChannel
         return $fallback ?? 101;
     }
 
-    public array $ptCodecsChannels = [];
-
-    public function registerPtCodecs(array $ptCodecs): void
+    private function relayDtmfPayloadForMember(
+        string $targetId,
+        rtpc   $sourcePacket,
+        int    $event,
+        int    $volume,
+        int    $duration,
+        bool   $isFirstPacket,
+        bool   $isEnd
+    ): void
     {
-        $preRender = [
-            0 => 'PCMU/8000',
-            1 => 'PCM/8000',
-            3 => 'GSM/8000',
-            8 => 'PCMA/8000',
-            10 => 'L16/44100/2',
-            11 => 'L16/44100/1',
-            18 => 'G729/8000',
-            101 => 'telephone-event/8000',
-        ];
-
-        // Registrar codecs padrão primeiro
-        foreach ($preRender as $pt => $codec) {
-            $parts = explode('/', $codec);
-            $codecName = $parts[0] ?? $pt;
-            $frequency = (int)($parts[1] ?? 8000);
-
-            $this->ptCodecs[$pt] = $codecName;
-            $this->ptFrequencies[$pt] = $frequency;
-
-            // Para telephone-event, usar chave composta para suportar múltiplas frequências
-            if (strtolower($codecName) === 'telephone-event') {
-                $this->ptCodecsFrequency[$codecName . '_' . $frequency] = $frequency;
-            } else {
-                $this->ptCodecsFrequency[$codecName] = $frequency;
-            }
+        $member = $this->members[$targetId] ?? null;
+        $channel = $member['rtpChannel'] ?? null;
+        if (!is_array($member) || !$channel instanceof rtpChannel) {
+            return;
         }
 
-        // Sobrescrever com codecs fornecidos pelo SDP
-        foreach ($ptCodecs as $pt => $codec) {
-            $parts = explode('/', $codec);
-            $codecName = $parts[0] ?? $pt;
-            $frequency = (int)($parts[1] ?? 8000);
-            $channels = (int)($parts[2] ?? 1);
-            $this->ptCodecsChannels[$pt] = $channels;
-
-            $this->ptCodecs[$pt] = $codecName;
-            $this->ptFrequencies[$pt] = $frequency;
-
-            // Para telephone-event, usar chave composta para suportar múltiplas frequências
-            if (strtolower($codecName) === 'telephone-event') {
-                $this->ptCodecsFrequency[$codecName . '_' . $frequency] = $frequency;
-            } else {
-                $this->ptCodecsFrequency[$codecName] = $frequency;
-            }
+        $eventKey = $sourcePacket->ssrc . ':' . $sourcePacket->timestamp . ':' . $event;
+        $state = $member['dtmfRelay'] ?? null;
+        if ($isFirstPacket || !is_array($state) || ($state['eventKey'] ?? '') !== $eventKey) {
+            $state = [
+                'eventKey' => $eventKey,
+                'lastProgressDuration' => 0,
+                'emitted' => false,
+                'endForwarded' => false,
+            ];
         }
+
+        // O campo duration recebido está no clock RFC4733. Para decidir quantos
+        // pacotes o destino precisa, usamos o ptime individual dele nesse mesmo clock.
+        $eventClockRate = max(1, $this->resolveFrequencyFromPt($sourcePacket->getCodec()));
+        $durationStep = max(1, (int)round(($eventClockRate * $channel->packetTimeMs) / 1000));
+        $nextDuration = (int)$state['lastProgressDuration'] + $durationStep;
+
+        while ($nextDuration <= $duration) {
+            $payload = pack('CCn', $event, $volume & 0x3F, $nextDuration);
+            $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], false, $nextDuration);
+            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
+            $state['emitted'] = true;
+            $state['lastProgressDuration'] = $nextDuration;
+            $nextDuration += $durationStep;
+        }
+
+        if ($isEnd) {
+            // Retransmissões E recebidas continuam sendo encaminhadas, mas nunca
+            // avançam novamente a timeline do destino.
+            $payload = pack('CCn', $event, 0x80 | ($volume & 0x3F), $duration);
+            $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], true, $duration);
+            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
+            $state['emitted'] = true;
+            if (!$state['endForwarded'] && $duration > $state['lastProgressDuration']) {
+                $residualDuration = $duration - $state['lastProgressDuration'];
+                $residualSamples = (int)round(($residualDuration * $channel->sampleRate) / $eventClockRate);
+                $channel->advanceTimestampBySamples($residualSamples);
+            }
+            $state['endForwarded'] = true;
+        }
+
+        $this->members[$targetId]['dtmfRelay'] = $state;
     }
-
-    public function packetOnTimeout(callable $param): void
-    {
-        $this->packetOnTimeoutCallable = $param;
-    }
-
-    public mixed $packetOnTimeoutCallable = false;
-
-    public function getFrequencyFromPtCodec(int $pt)
-    {
-        return $this->resolveFrequencyFromPt($pt);
-    }
-
 
     /**
      * Processa eventos telephone-event (RFC 4733/2833)
@@ -2617,6 +1802,801 @@ class MediaChannel
                 }
             }
         });
+    }
+
+    private function recordRelayInterval(string $id, int $sentAtNs, int $ptimeMs): void
+    {
+        $metrics = &$this->relayMetrics[$id];
+        $lastSentAtNs = (int)($metrics['last_send_at_ns'] ?? 0);
+        if ($lastSentAtNs > 0) {
+            $intervalMs = ($sentAtNs - $lastSentAtNs) / 1_000_000;
+            $metrics['interval_samples']++;
+            $metrics['interval_error_ms_sum'] += abs($intervalMs - $ptimeMs);
+            $minimum = (float)$metrics['min_interval_ms'];
+            $metrics['min_interval_ms'] = $minimum === 0.0
+                ? $intervalMs
+                : min($minimum, $intervalMs);
+            $metrics['max_interval_ms'] = max(
+                (float)$metrics['max_interval_ms'],
+                $intervalMs,
+            );
+        }
+        $metrics['last_send_at_ns'] = $sentAtNs;
+    }
+
+    private function decodeGsmPayloadForMember(string $id, string $payload): string|false
+    {
+        $decoder = $this->members[$id]['gsmDecoder'] ?? null;
+        if (!$decoder instanceof gsmChannel || $payload === '' || (strlen($payload) % self::GSM_BYTES_PER_FRAME) !== 0) {
+            return false;
+        }
+
+        $pcm = $decoder->decode($payload);
+        $expectedBytes = intdiv(strlen($payload), self::GSM_BYTES_PER_FRAME) * self::GSM_PCM_BYTES_PER_FRAME;
+        if ($pcm === false || strlen($pcm) !== $expectedBytes) {
+            return false;
+        }
+        return $pcm;
+    }
+
+    /**
+     * Repacketized bridge audio must leave at the destination ptime. A source RTP
+     * carrying 40/60 ms can produce two or three 20 ms destination frames; sending
+     * those frames in the receive callback creates a burst followed by an equally
+     * long gap and repeatedly starves endpoint jitter buffers.
+     */
+    private function queueRelayedPcmForMember(string $id, string $pcm): void
+    {
+        if (!isset($this->members[$id])) {
+            return;
+        }
+        $member = &$this->members[$id];
+        $channel = $member['rtpChannel'] ?? null;
+        if (!$channel instanceof rtpChannel) {
+            throw new RuntimeException('relay_rtp_channel_not_found');
+        }
+
+        $format = $this->pcmFormatForMember($id);
+        $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
+        if ($frameBytes <= 0) {
+            throw new RuntimeException('relay_frame_size_invalid');
+        }
+        $member['relayFrameBytes'] = $frameBytes;
+
+        /** @var ByteBuffer $buffer */
+        $buffer = $member['relayPcmBuffer'];
+        /** @var Channel $wake */
+        $wake = $member['relayWake'];
+        if ($pcm !== '') {
+            $buffer->append($pcm);
+        }
+
+        $maxFrames = max(2, (int)ceil(self::MAX_RELAY_BACKLOG_MS / $channel->packetTimeMs));
+        $bufferBytes = $buffer->length();
+        $excessBytes = $bufferBytes - $frameBytes * $maxFrames;
+        if ($excessBytes > 0) {
+            // Match the old whole-frame discard, including a partial excess.
+            $droppedFrames = intdiv($excessBytes - 1, $frameBytes) + 1;
+            $droppedBytes = $droppedFrames * $frameBytes;
+            $buffer->discard($droppedBytes);
+            $bufferBytes -= $droppedBytes;
+            $this->relayMetrics[$id]['dropped_frames'] += $droppedFrames;
+        }
+        $this->relayMetrics[$id]['max_queue_frames'] = max($this->relayMetrics[$id]['max_queue_frames'], intdiv($bufferBytes, $frameBytes));
+        if (isset($this->relayPacerRunning[$id])) {
+            // Um único sinal pendente basta para retomar o consumo do buffer.
+            if (!$wake->isFull()) {
+                $wake->push(true, 0.0);
+            }
+            return;
+        }
+
+        if (!$this->active || !isset($this->members[$id]) || isset($this->relayPacerRunning[$id])) {
+            return;
+        }
+
+        $this->relayPacerRunning[$id] = true;
+        Coroutine::create(function () use ($id, $channel, $buffer, $wake): void {
+            $nextSendAtNs = hrtime(true);
+            try {
+                while ($this->active && ($this->members[$id]['relayWake'] ?? null) === $wake) {
+                    $frameBytes = $this->members[$id]['relayFrameBytes'];
+                    // Sem um frame completo, aguarda PCM sem encerrar o pacer.
+                    while (!$buffer->has($frameBytes)) {
+                        if ($wake->pop() === false
+                            || !$this->active
+                            || ($this->members[$id]['relayWake'] ?? null) !== $wake) {
+                            return;
+                        }
+                        $frameBytes = $this->members[$id]['relayFrameBytes'];
+                    }
+
+                    $intervalNs = $channel->packetTimeMs * 1_000_000;
+                    $nowNs = hrtime(true);
+                    if ($nextSendAtNs < ($nowNs - $intervalNs)) {
+                        $nextSendAtNs = $nowNs;
+                    }
+                    $remainingNs = $nextSendAtNs - $nowNs;
+                    if ($remainingNs > 0) {
+                        Coroutine::sleep(max(0.001, $remainingNs / 1_000_000_000));
+                    }
+
+                    if (!$this->active || ($this->members[$id]['relayWake'] ?? null) !== $wake) {
+                        return;
+                    }
+                    if ($frameBytes !== $this->members[$id]['relayFrameBytes'] || !$buffer->has($frameBytes)) {
+                        continue;
+                    }
+                    $frame = $buffer->pop($frameBytes);
+                    $sentAtNs = hrtime(true);
+                    $lateNs = max(0, $sentAtNs - $nextSendAtNs);
+                    if ($lateNs >= 2_000_000) $this->relayMetrics[$id]['late_packets']++;
+                    $this->relayMetrics[$id]['max_late_ms'] = max($this->relayMetrics[$id]['max_late_ms'], $lateNs / 1_000_000);
+                    $this->recordRelayInterval($id, $sentAtNs, $channel->packetTimeMs);
+                    $this->sendPcmFrameForMember($id, $channel, $frame, false);
+                    $this->relayMetrics[$id]['packets_sent']++;
+                    $nextSendAtNs += $intervalNs;
+                }
+            } catch (Throwable $e) {
+                if ($this->debugEnabled) {
+                    cli::pcl("{$this->callId} MediaChannel relay pacer {$id}: {$e->getMessage()}", 'red');
+                }
+            } finally {
+                if (!isset($this->members[$id]) || $this->members[$id]['relayWake'] === $wake) {
+                    unset($this->relayPacerRunning[$id]);
+                }
+            }
+        });
+    }
+
+    /**
+     * Habilita ou desabilita a coleta de métricas de áudio.
+     *
+     * Ao desabilitar, os valores já coletados são preservados e o estado
+     * temporário de perda/jitter é liberado. Ao reabilitar, perda e jitter
+     * voltam a ser calculados a partir do próximo pacote RTP.
+     */
+    public function setAudioMetricsEnabled(bool $enabled): void
+    {
+        if ($this->audioMetricsEnabled === $enabled) {
+            return;
+        }
+
+        $this->audioMetricsEnabled = $enabled;
+        $this->rtpStats = [];
+    }
+
+    public function getAudioMetrics(): array
+    {
+        $metrics = $this->audioMetrics;
+        if ($this->metricJitterFrequency > 0) {
+            $metrics['jitter_ms'] = $metrics['jitter'] * (1000.0 / $this->metricJitterFrequency);
+        }
+        return $metrics;
+    }
+
+    public function send2833(string $digit): void
+    {
+        if ($this->socket->isClosed()) {
+            return;
+        }
+
+        if (empty($this->members)) {
+            return;
+        }
+
+        $event = match (strtoupper($digit)) {
+            '0' => 0,
+            '1' => 1,
+            '2' => 2,
+            '3' => 3,
+            '4' => 4,
+            '5' => 5,
+            '6' => 6,
+            '7' => 7,
+            '8' => 8,
+            '9' => 9,
+            '*' => 10,
+            '#' => 11,
+            'A' => 12,
+            'B' => 13,
+            'C' => 14,
+            'D' => 15,
+            default => null,
+        };
+
+        if ($event === null) {
+            cli::pcl("[DTMF] Dígito inválido: {$digit}", "bold_red");
+            return;
+        }
+
+        // Snapshot das chaves dos membros para iterar de forma estável.
+        $memberKeys = array_keys($this->members);
+
+        // Envio SÍNCRONO (sem coroutine separada): garante que múltiplos dígitos
+        // enviados em sequência cheguem na ORDEM correta. Os Coroutine::sleep()
+        // abaixo apenas cedem o controle para o agendador (o loop de mídia roda
+        // em outra coroutine), portanto não bloqueiam o áudio. Enquanto o tom é
+        // transmitido, a flag dtmfInUse suspende o relay de áudio para não
+        // sobrepor pacotes na mesma SSRC (causa de chiado e perda de pacotes).
+        try {
+            $this->dtmfInUse = true;
+
+            // RFC 4733: volume=10 e duração total de 160ms (1280 samples@8kHz).
+            // O intervalo e o avanço por pacote seguem o ptime de cada destino.
+            // 160ms é mais compatível com a maioria dos endpoints SIP/PJSIP e evita
+            // que o evento se arraste por tempo demais em relação a outros clientes.
+            $volume = 10;
+            $endRetransmits = 3;
+            $durationMs = 160;
+
+            foreach ($memberKeys as $key) {
+                $member = $this->members[$key] ?? null;
+                if ($member === null) {
+                    continue;
+                }
+
+                $ip = $member['address'] ?? null;
+                $port = $member['port'] ?? null;
+                if (empty($ip) || empty($port)) {
+                    continue;
+                }
+
+                $rtpChannel = $member['rtpChannel'] ?? null;
+                if (!$rtpChannel instanceof rtpChannel) {
+                    continue;
+                }
+
+                $ptimeMs = $rtpChannel->packetTimeMs;
+                $memberFrequency = max(1, (int)($member['frequency'] ?? $rtpChannel->sampleRate));
+                $ptTelephoneEvent = $this->findTelephoneEventPt($memberFrequency);
+                $eventClockRate = (int)($this->ptFrequencies[$ptTelephoneEvent] ?? 8000);
+                $finalDurationSamples = max(1, (int)round(($eventClockRate * $durationMs) / 1000));
+                $stepSamples = max(1, (int)round(($eventClockRate * $ptimeMs) / 1000));
+                $steps = max(1, (int)ceil($finalDurationSamples / $stepSamples));
+                $rtpChannel->setNewPtDTMF($ptTelephoneEvent);
+
+                // Timestamp do evento fixo em todos os pacotes do mesmo dígito (RFC 4733)
+                $eventTs = (int)$rtpChannel->timestamp;
+
+                // Pacotes de progresso do evento
+                for ($i = 1; $i <= $steps; $i++) {
+                    if ($this->socket->isClosed()) {
+                        return;
+                    }
+
+                    $duration = $i * $stepSamples;
+                    if ($duration > $finalDurationSamples) {
+                        $duration = $finalDurationSamples;
+                    }
+
+                    $isFirst = ($i === 1);
+                    $isLast = ($duration >= $finalDurationSamples);
+
+                    // Byte 2 do payload: bit 7 = E (não setar aqui); bits 0..5 = volume
+                    $payload = pack('CCn', $event, $volume & 0x3F, $duration);
+
+                    $packet = $rtpChannel->buildDtmfForwardPacket($payload, $eventTs, $isFirst);
+                    $this->socket->sendto($ip, $port, $packet);
+
+                    // Dorme entre os pacotes, exceto depois do último "progresso"
+                    if (!$isLast) {
+                        Coroutine::sleep($ptimeMs / 1000);
+                    }
+                }
+
+                // Retransmite o último pacote com E-bit 3 vezes
+                $payloadEnd = pack('CCn', $event, 0x80 | ($volume & 0x3F), $finalDurationSamples);
+
+                for ($r = 0; $r < $endRetransmits; $r++) {
+                    if ($this->socket->isClosed()) {
+                        return;
+                    }
+
+                    $packet = $rtpChannel->buildDtmfForwardPacket($payloadEnd, $eventTs, false);
+                    $this->socket->sendto($ip, $port, $packet);
+
+                    if ($r < $endRetransmits - 1) {
+                        Coroutine::sleep($ptimeMs / 1000);
+                    }
+                }
+
+                // Mantém a timeline de áudio contínua após o evento DTMF
+                $audioDurationSamples = (int)round(($rtpChannel->sampleRate * $durationMs) / 1000);
+                $rtpChannel->advanceTimestampBySamples($audioDurationSamples);
+            }
+        } catch (Throwable $e) {
+            // silencioso: não interrompe o fluxo de áudio da chamada
+        } finally {
+            $this->dtmfInUse = false;
+        }
+    }
+
+    public function setLegInjectionActive(string $leg, bool $active): void
+    {
+        $leg = strtolower(trim($leg));
+        if (!in_array($leg, ['a', 'b'], true)) {
+            return;
+        }
+        if ($active) {
+            $this->injectedLegs[$leg] = true;
+            foreach ($this->members as $member) {
+                if (strtolower((string)($member['leg'] ?? '')) === $leg && isset($member['rtpChannel'])) {
+                    $member['rtpChannel']->setMarkerBit(true);
+                }
+            }
+        } else {
+            unset($this->injectedLegs[$leg]);
+        }
+    }
+
+    /**
+     * Injects arbitrary signed 16-bit little-endian PCM into a negotiated leg.
+     * The caller does not need to slice frames: incomplete PCM is accumulated and
+     * oversized PCM emits every complete RTP allowed by the member's ptime.
+     * Encoding and RTP state stay owned by the member's existing rtpChannel.
+     *
+     * @return array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}|null
+     */
+    public function sendPcmToLeg(string $leg, string $pcm, int $sourceFrequency, int $sourceChannels = 1): ?array
+    {
+        $sent = $this->pushPcmToLeg($leg, $pcm, $sourceFrequency, $sourceChannels);
+        return $sent === null || $sent === [] ? null : $sent[array_key_last($sent)];
+    }
+
+    /** @return list<array<string,int|string>>|null Null means the leg is unavailable; [] means accepted and buffered. */
+    public function pushPcmToLeg(string $leg, string $pcm, int $sourceFrequency, int $sourceChannels = 1): ?array
+    {
+        $leg = strtolower(trim($leg));
+        if (!$this->active || !in_array($leg, ['a', 'b'], true) || $sourceFrequency <= 0
+            || !in_array($sourceChannels, [1, 2], true)) {
+            return null;
+        }
+        $id = $this->readyMemberIdForLeg($leg);
+        if ($id === null) return null;
+        $converted = $this->convertPcmForMember($id, $pcm, $sourceFrequency, $sourceChannels, $leg, true);
+        return $this->queuePcmForMember($id, $converted);
+    }
+
+    private function readyMemberIdForLeg(string $leg): ?string
+    {
+        if (!in_array($leg, ['a', 'b'], true)) return null;
+        $id = $this->legMemberIds[$leg] ?? '';
+        if ($id !== '' && ($this->members[$id]['rtpChannel'] ?? null) instanceof rtpChannel) return $id;
+        foreach ($this->members as $id => $member) {
+            if (strtolower((string)($member['leg'] ?? '')) === $leg
+                && ($member['rtpChannel'] ?? null) instanceof rtpChannel) return $id;
+        }
+        return null;
+    }
+
+    private function convertPcmForMember(string $id, string $pcm, int $sourceFrequency, int $sourceChannels,
+                                         string $sourceKey, bool $injection): string
+    {
+        if ($sourceFrequency <= 0 || $sourceChannels <= 0) {
+            throw new RuntimeException('playback_pcm_invalid');
+        }
+        if ((strlen($pcm) % (2 * $sourceChannels)) !== 0) {
+            throw new RuntimeException('playback_pcm_alignment_invalid');
+        }
+
+        $format = $this->pcmFormatForMember($id);
+        if ($sourceFrequency === $format['frequency'] && $sourceChannels === $format['channels']) {
+            if ($injection) unset($this->injectionPcmStreams[$sourceKey]);
+            elseif ($this->relayPcmStreams !== []) {
+                unset($this->relayPcmStreams[$sourceKey . '>' . $this->logicalMemberKey($id)]);
+            }
+            return $pcm;
+        }
+
+
+        $key = $injection ? $sourceKey : $sourceKey . '>' . $this->logicalMemberKey($id);
+        $streams = &$this->{$injection ? 'injectionPcmStreams' : 'relayPcmStreams'};
+        $stream = $streams[$key] ?? null;
+        if (!$stream instanceof PcmStreamConverter
+            || $stream->sourceRate !== $sourceFrequency || $stream->sourceChannels !== $sourceChannels
+            || $stream->targetRate !== $format['frequency'] || $stream->targetChannels !== $format['channels']) {
+            $stream = new PcmStreamConverter($sourceFrequency, $sourceChannels, $format['frequency'], $format['channels']);
+            $streams[$key] = $stream;
+        }
+        return $stream->push($pcm);
+    }
+
+    private function logicalMemberKey(string $id): string
+    {
+        $leg = strtolower((string)($this->members[$id]['leg'] ?? ''));
+        return in_array($leg, ['a', 'b'], true) ? $leg : $id;
+    }
+
+    /** Finish a normal injection. A final partial ptime is padded with silence. */
+    public function finishPcmToLeg(string $leg): ?array
+    {
+        $leg = strtolower(trim($leg));
+        $converter = $this->injectionPcmStreams[$leg] ?? null;
+        unset($this->injectionPcmStreams[$leg]);
+        $id = $this->readyMemberIdForLeg($leg);
+        if ($id === null) return null;
+        $tail = $converter?->finish() ?? '';
+        $sent = $this->queuePcmForMember($id, $tail);
+        $channel = $this->members[$id]['rtpChannel'];
+        $format = $this->pcmFormatForMember($id);
+        $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
+        $residual = (string)($this->members[$id]['pcmAccumulator'] ?? '');
+        if ($residual !== '') {
+            $sent = array_merge($sent, $this->queuePcmForMember($id,
+                str_repeat("\0", $frameBytes - strlen($residual))));
+        }
+        return $sent;
+    }
+
+    public function cancelPcmToLeg(string $leg): void
+    {
+        $leg = strtolower(trim($leg));
+        unset($this->injectionPcmStreams[$leg]);
+        $id = $this->readyMemberIdForLeg($leg);
+        if ($id !== null) $this->members[$id]['pcmAccumulator'] = '';
+    }
+
+    /** @return array<string,array<string,int|float|string>> */
+    public function getRelayMetrics(): array
+    {
+        $result = [];
+        foreach ($this->relayMetrics as $id => $metrics) {
+            $samples = (int)$metrics['interval_samples'];
+            $metrics['avg_interval_error_ms'] = $samples > 0
+                ? round((float)$metrics['interval_error_ms_sum'] / $samples, 3)
+                : 0.0;
+            $metrics['max_late_ms'] = round((float)$metrics['max_late_ms'], 3);
+            $metrics['min_interval_ms'] = round((float)$metrics['min_interval_ms'], 3);
+            $metrics['max_interval_ms'] = round((float)$metrics['max_interval_ms'], 3);
+            unset($metrics['interval_error_ms_sum'], $metrics['last_send_at_ns']);
+            $leg = (string)($metrics['leg'] ?: $id);
+            $result[$leg] = $metrics;
+        }
+        return $result;
+    }
+
+    public function rebindMemberTransport(string $leg, string $address, int $port): bool
+    {
+        $leg = strtolower(trim($leg));
+        $address = trim($address);
+        if (!in_array($leg, ['a', 'b'], true) || $address === '' || $port <= 0) {
+            return false;
+        }
+
+        $current = $this->memberByLeg($leg);
+        if (!is_array($current)) {
+            return false;
+        }
+
+        $currentId = $this->legMemberIds[$leg] ?? '';
+        $newId = $address . ':' . $port;
+        if ($currentId === $newId && (string)($current['address'] ?? '') === $address && (int)($current['port'] ?? 0) === $port) {
+            return false;
+        }
+
+        $current['address'] = $address;
+        $current['port'] = $port;
+        $current['leg'] = $leg;
+
+        if ($currentId !== '' && isset($this->members[$currentId])) {
+            $this->retiredMemberEndpoints[$currentId] = true;
+            unset($this->members[$currentId]);
+            $current['relayWake']->close();
+        }
+        $current['relayWake'] = new Channel(1);
+        $this->members[$newId] = $current;
+        unset($this->memberPcmFormats[$currentId], $this->memberPcmFormats[$newId]);
+        unset($this->retiredMemberEndpoints[$newId]);
+        if ($currentId !== '' && isset($this->relayMetrics[$currentId])) {
+            $this->relayMetrics[$newId] = $this->relayMetrics[$currentId];
+            unset($this->relayMetrics[$currentId]);
+        }
+        $this->legMemberIds[$leg] = $newId;
+        foreach ($this->rtpChanMemberIds as $ssrc => $memberId) {
+            if ($memberId === $currentId) {
+                $this->rtpChanMemberIds[$ssrc] = $newId;
+            }
+        }
+
+        return true;
+    }
+
+    /** @return array<string,mixed>|null */
+    public function memberByLeg(string $leg): ?array
+    {
+        $leg = strtolower(trim($leg));
+        if (!in_array($leg, ['a', 'b'], true)) {
+            return null;
+        }
+
+        $canonicalId = $this->legMemberIds[$leg] ?? '';
+        if ($canonicalId !== '' && isset($this->members[$canonicalId])) {
+            return $this->members[$canonicalId];
+        }
+
+        foreach ($this->members as $id => $member) {
+            if (strtolower((string)($member['leg'] ?? '')) === $leg) {
+                $this->legMemberIds[$leg] = $id;
+                return $member;
+            }
+        }
+
+        return null;
+    }
+
+    public function registerPtCodecs(array $ptCodecs): void
+    {
+        $preRender = [
+            0 => 'PCMU/8000',
+            1 => 'PCM/8000',
+            3 => 'GSM/8000',
+            8 => 'PCMA/8000',
+            10 => 'L16/44100/2',
+            11 => 'L16/44100/1',
+            18 => 'G729/8000',
+            101 => 'telephone-event/8000',
+        ];
+
+        // Registrar codecs padrão primeiro
+        foreach ($preRender as $pt => $codec) {
+            $parts = explode('/', $codec);
+            $codecName = $parts[0] ?? $pt;
+            $frequency = (int)($parts[1] ?? 8000);
+
+            $this->ptCodecs[$pt] = $codecName;
+            $this->ptFrequencies[$pt] = $frequency;
+
+            // Para telephone-event, usar chave composta para suportar múltiplas frequências
+            if (strtolower($codecName) === 'telephone-event') {
+                $this->ptCodecsFrequency[$codecName . '_' . $frequency] = $frequency;
+            } else {
+                $this->ptCodecsFrequency[$codecName] = $frequency;
+            }
+        }
+
+        // Sobrescrever com codecs fornecidos pelo SDP
+        foreach ($ptCodecs as $pt => $codec) {
+            $parts = explode('/', $codec);
+            $codecName = $parts[0] ?? $pt;
+            $frequency = (int)($parts[1] ?? 8000);
+            $channels = (int)($parts[2] ?? 1);
+            $this->ptCodecsChannels[$pt] = $channels;
+
+            $this->ptCodecs[$pt] = $codecName;
+            $this->ptFrequencies[$pt] = $frequency;
+
+            // Para telephone-event, usar chave composta para suportar múltiplas frequências
+            if (strtolower($codecName) === 'telephone-event') {
+                $this->ptCodecsFrequency[$codecName . '_' . $frequency] = $frequency;
+            } else {
+                $this->ptCodecsFrequency[$codecName] = $frequency;
+            }
+        }
+    }
+
+    public function packetOnTimeout(callable $param): void
+    {
+        $this->packetOnTimeoutCallable = $param;
+    }
+
+    public function getFrequencyFromPtCodec(int $pt)
+    {
+        return $this->resolveFrequencyFromPt($pt);
+    }
+
+    private function processVAD(string $pcmData, ...$extra): void
+    {
+        if (!$this->vadEnabled) {
+            return;
+        }
+        $energy = volumeAverage($pcmData);
+        $idFrom = $extra[0] ?? $this->callId;
+        $frequency = (int)($extra[1] ?? $this->members[$idFrom]['frequency'] ?? 0);
+        $channels = (int)($extra[2] ?? $this->members[$idFrom]['channels'] ?? 0);
+        $frameDuration = $this->packetTimeMs / 1000;
+        if ($frequency > 0 && $channels > 0 && (strlen($pcmData) % (2 * $channels)) === 0) {
+            $frameDuration = (strlen($pcmData) / (2 * $channels)) / $frequency;
+        }
+        if ($this->audioMetricsEnabled) {
+            $this->audioMetrics['avg_energy'] = $this->audioMetrics['avg_energy'] * 0.9 + $energy * 0.1;
+        }
+        $wasActive = $this->isVoiceActive;
+        if ($energy > $this->vadRegistrationThreshold) {
+            if (!isset($this->registeredIds[$idFrom])) {
+                $this->registeredIds[$idFrom] = true;
+            }
+            $this->lastVadActivity[$idFrom] = microtime(true);
+        }
+        if ($energy > $this->vadThreshold) {
+            $this->isVoiceActive = true;
+            // Mantém os 400 ms legados (20 frames de 20 ms) mesmo quando a
+            // origem usa outro ptime ou entrega PCM com duração diferente.
+            $legacyHangoverSeconds = ($this->vadHangoverFrames * self::DEFAULT_PACKET_TIME_MS) / 1000;
+            $this->vadCurrentHangover = max(1, (int)ceil($legacyHangoverSeconds / $frameDuration));
+        } else if ($this->vadCurrentHangover > 0) {
+            $this->vadCurrentHangover--;
+            $this->isVoiceActive = true;
+        } else {
+            $this->isVoiceActive = false;
+        }
+        if ($wasActive !== $this->isVoiceActive) {
+            if (is_callable($this->onVadChangeCallable)) {
+                go($this->onVadChangeCallable, $this->isVoiceActive, $energy, $extra[0]);
+            }
+        }
+        if ($this->audioMetricsEnabled) {
+            if ($this->isVoiceActive) {
+                $this->audioMetrics['voice_time'] += $frameDuration;
+            } else {
+                $this->audioMetrics['silence_time'] += $frameDuration;
+            }
+        }
+    }
+
+    private function checkVadTimeouts(): bool
+    {
+        $currentTime = microtime(true);
+        foreach ($this->registeredIds as $idFrom => $registered) {
+            if (!$registered) {
+                continue;
+            }
+            $lastActivity = $this->lastVadActivity[$idFrom] ?? 0;
+            if ($currentTime - $lastActivity > $this->vadTimeoutSeconds) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function startRelayPacerForMember(string $id): void
+    {
+        if (!$this->active || !isset($this->members[$id]) || isset($this->relayPacerRunning[$id])) {
+            return;
+        }
+
+        $this->relayPacerRunning[$id] = true;
+        Coroutine::create(function () use ($id): void {
+            try {
+                while ($this->active && isset($this->members[$id])) {
+                    $channel = $this->members[$id]['rtpChannel'] ?? null;
+                    if (!$channel instanceof rtpChannel) {
+                        return;
+                    }
+                    $format = $this->pcmFormatForMember($id);
+                    $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
+                    $buffer = $this->relayBufferForMember($id);
+                    if ($frameBytes <= 0 || !$buffer->has($frameBytes)) {
+                        return;
+                    }
+
+                    $intervalNs = $channel->packetTimeMs * 1_000_000;
+                    $nowNs = hrtime(true);
+                    $nextSendAtNs = $this->relayNextSendAtNs[$id] ?? $nowNs;
+                    if ($nextSendAtNs < ($nowNs - $intervalNs)) {
+                        // Atraso maior que um ptime nunca é compensado com rajada.
+                        $nextSendAtNs = $nowNs;
+                    }
+                    $remainingNs = $nextSendAtNs - $nowNs;
+                    if ($remainingNs > 0) {
+                        Coroutine::sleep(max(0.001, $remainingNs / 1_000_000_000));
+                    }
+
+                    if (!$this->active || !isset($this->members[$id]) || !$buffer->has($frameBytes)) {
+                        return;
+                    }
+                    $actualSendAtNs = hrtime(true);
+                    $lateNs = max(0, $actualSendAtNs - $nextSendAtNs);
+                    if ($lateNs >= 2_000_000) {
+                        $this->relayMetrics[$id]['late_packets']++;
+                    }
+                    $this->relayMetrics[$id]['max_late_ms'] = max(
+                        (float)$this->relayMetrics[$id]['max_late_ms'],
+                        $lateNs / 1_000_000,
+                    );
+
+                    $frame = $buffer->pop($frameBytes);
+                    $this->recordRelayInterval($id, $actualSendAtNs, $channel->packetTimeMs);
+                    $this->sendPcmFrameForMember($id, $channel, $frame, false);
+                    $this->relayMetrics[$id]['packets_sent']++;
+                    $completedAtNs = hrtime(true);
+                    // Compensa apenas o jitter pequeno do scheduler. Um atraso
+                    // relevante, inclusive dentro do envio, reinicia a cadência.
+                    $this->relayNextSendAtNs[$id] = $lateNs <= intdiv($intervalNs, 2)
+                    && ($completedAtNs - $actualSendAtNs) <= intdiv($intervalNs, 2)
+                        ? $nextSendAtNs + $intervalNs
+                        : $completedAtNs + $intervalNs;
+                }
+            } catch (Throwable $e) {
+                if ($this->debugEnabled) {
+                    cli::pcl("{$this->callId} MediaChannel relay pacer {$id}: {$e->getMessage()}", 'red');
+                }
+            } finally {
+                unset($this->relayPacerRunning[$id]);
+            }
+        });
+    }
+
+    private function relayBufferForMember(string $id): ByteBuffer
+    {
+        $buffer = $this->members[$id]['relayPcmBuffer'] ?? null;
+        if ($buffer instanceof ByteBuffer) {
+            return $buffer;
+        }
+
+        $buffer = new ByteBuffer(4096);
+        $legacy = (string)($this->members[$id]['relayPcmAccumulator'] ?? '');
+        if ($legacy !== '') {
+            $buffer->append($legacy);
+        }
+        $this->members[$id]['relayPcmBuffer'] = $buffer;
+        unset($this->members[$id]['relayPcmAccumulator']);
+        return $buffer;
+    }
+
+    private function makeSilencePayloadForMember(array $member): ?string
+    {
+        $codec = strtoupper($member['codec'] ?? 'PCMA');
+        $frequency = (int)($member['frequency'] ?? 8000);
+        $samplesPerPacket = ($member['rtpChannel'] ?? null) instanceof rtpChannel
+            ? $member['rtpChannel']->samplesPerPacket
+            : $this->samplesForPacket($frequency, (int)($member['ptime'] ?? $this->packetTimeMs));
+
+        switch ($codec) {
+            case 'PCMA':
+                return str_repeat("\xD5", $samplesPerPacket);
+
+            case 'PCMU':
+                return str_repeat("\xFF", $samplesPerPacket);
+
+            case 'L16':
+            case 'PCM':
+                $channels = $member['channels'] ?? 1;
+                $samples = $samplesPerPacket * $channels;
+                return str_repeat("\x00\x00", $samples);
+
+            case 'OPUS':
+                $opus = $member['opusEncoder'] ?? $member['opus'] ?? null;
+                if (!$opus instanceof opusChannel) {
+                    return null;
+                }
+                $channels = max(1, (int)($member['channels'] ?? 1));
+                $pcm = str_repeat("\x00\x00", $samplesPerPacket * $channels);
+                return $opus->encode($pcm);
+
+            case 'G729':
+                if (!isset($member['bcg729Channel'])) {
+                    return null;
+                }
+                // G.729 trabalha com frames indivisíveis de 10ms (80 samples @ 8kHz).
+                if ($samplesPerPacket % 80 !== 0) {
+                    return null;
+                }
+                $pcm10ms = str_repeat("\x00\x00", 80);
+                $payload = '';
+                for ($frame = 0; $frame < intdiv($samplesPerPacket, 80); $frame++) {
+                    $payload .= $member['bcg729Channel']->encode($pcm10ms);
+                }
+                return $payload;
+
+            case 'GSM':
+                $encoder = $member['gsmEncoder'] ?? null;
+                if (!$encoder instanceof gsmChannel || $samplesPerPacket % 160 !== 0) {
+                    return null;
+                }
+                $pcm = str_repeat("\x00\x00", $samplesPerPacket);
+                $payload = $encoder->encode($pcm);
+                $expectedBytes = intdiv($samplesPerPacket, 160) * self::GSM_BYTES_PER_FRAME;
+                return $payload !== false && strlen($payload) === $expectedBytes ? $payload : null;
+
+            default:
+                return null;
+        }
+    }
+
+    private function samplesForPacket(int $frequency, ?int $ptimeMs = null): int
+    {
+        return max(1, (int)round(($frequency * ($ptimeMs ?? $this->packetTimeMs)) / 1000));
     }
 
     private function translateDigit(mixed $event): string
