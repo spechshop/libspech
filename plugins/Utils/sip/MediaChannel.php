@@ -1870,6 +1870,15 @@ private array $dtmfFiredGuard = [];
         return $pcm;
     }
 
+    private static function nextRelayDeadlineNs(int $deadlineNs, int $completedAtNs, int $intervalNs): int
+    {
+        // Keep the phase for small jitter. Encoding or a yielding send can also consume the slot.
+        if ($completedAtNs - $deadlineNs > intdiv($intervalNs, 2)) {
+            return $completedAtNs + $intervalNs;
+        }
+        return $deadlineNs + $intervalNs;
+    }
+
     /**
      * Repacketized bridge audio must leave at the destination ptime. A source RTP
      * carrying 40/60 ms can produce two or three 20 ms destination frames; sending
@@ -1944,12 +1953,12 @@ private array $dtmfFiredGuard = [];
 
                     $intervalNs = $channel->packetTimeMs * 1_000_000;
                     $nowNs = hrtime(true);
-                    if ($nextSendAtNs < ($nowNs - $intervalNs)) {
-                        $nextSendAtNs = $nowNs;
-                    }
+                    // Idle time waiting for PCM is excluded from the existing lateness metric.
+                    $expectedAtNs = $nextSendAtNs < $nowNs - $intervalNs ? $nowNs : $nextSendAtNs;
                     $remainingNs = $nextSendAtNs - $nowNs;
-                    if ($remainingNs > 0) {
+                    while ($remainingNs > 0) {
                         Coroutine::sleep(max(0.001, $remainingNs / 1_000_000_000));
+                        $remainingNs = $nextSendAtNs - hrtime(true);
                     }
 
                     if (!$this->active || ($this->members[$id]['relayWake'] ?? null) !== $wake) {
@@ -1959,14 +1968,14 @@ private array $dtmfFiredGuard = [];
                         continue;
                     }
                     $frame = $buffer->pop($frameBytes);
-                    $sentAtNs = hrtime(true);
-                    $lateNs = max(0, $sentAtNs - $nextSendAtNs);
+                    $lateNs = max(0, hrtime(true) - $expectedAtNs);
                     if ($lateNs >= 2_000_000) $this->relayMetrics[$id]['late_packets']++;
                     $this->relayMetrics[$id]['max_late_ms'] = max($this->relayMetrics[$id]['max_late_ms'], $lateNs / 1_000_000);
-                    $this->recordRelayInterval($id, $sentAtNs, $channel->packetTimeMs);
                     $this->sendPcmFrameForMember($id, $channel, $frame, false);
+                    $completedAtNs = hrtime(true);
+                    $this->recordRelayInterval($id, $completedAtNs, $channel->packetTimeMs);
                     $this->relayMetrics[$id]['packets_sent']++;
-                    $nextSendAtNs += $intervalNs;
+                    $nextSendAtNs = self::nextRelayDeadlineNs($nextSendAtNs, $completedAtNs, $intervalNs);
                 }
             } catch (Throwable $e) {
                 if ($this->debugEnabled) {
