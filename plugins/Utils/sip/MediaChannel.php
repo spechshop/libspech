@@ -169,6 +169,14 @@ private array $dtmfPacketCache = [];
 private array $dtmfFiredGuard = [];
     // Estado por ssrc para cálculo barato de perda/jitter (RFC 3550), sem funções pesadas
     private bool $audioMetricsEnabled = false;
+    private bool $endpointMetricsEnabled = false;
+    private const ENDPOINT_METRICS_LIMIT = 32;
+    private const ENDPOINT_STREAM_LIMIT = 8;
+    private array $endpointMetrics = [];
+    private array $endpointRejected = [];
+    private int $endpointOverflow = 0;
+    private int $endpointStreamOverflow = 0;
+    private int $endpointRejectedOverflow = 0;
     private array $rtpStats = [];
     private int $metricJitterFrequency = 0;
     private bool $adaptationEnabled = false;
@@ -703,6 +711,7 @@ private array $dtmfFiredGuard = [];
                         : rtpc::fromNativeBuffer($nativeBuffer, $packetLength, $nativeHeader);
 
                     if (!$rtpc->isValidRtpPacket()) {
+                        if ($this->endpointMetricsEnabled) $this->countEndpointRejected($idFrom, 'invalid_rtp');
                         continue;
                     }
 
@@ -718,7 +727,10 @@ private array $dtmfFiredGuard = [];
                         // activity record before the session authorizes the peer.
                         ($this->unknownEndpointCallable)($rtpc, $peer, $this);
                         $sourceMember = $this->members[$idFrom] ?? null;
-                        if (!$this->active || $sourceMember === null) continue;
+                        if (!$this->active || $sourceMember === null) {
+                            if ($this->endpointMetricsEnabled) $this->countEndpointRejected($idFrom, 'unknown_endpoint');
+                            continue;
+                        }
                     }
                     $lastPacketTime = $currentTime;
                     $this->packetsProcessed++;
@@ -733,6 +745,7 @@ private array $dtmfFiredGuard = [];
                     $codec = $this->resolveRxCodecNameForMember($pt, $sourceMember);
                     if ($codec === null) {
                         // PT sem rtpmap explícito e sem binding RTP/AVP conhecido.
+                        if ($this->endpointMetricsEnabled) $this->countEndpointRejected($idFrom, 'unsupported_payload');
                         continue;
                     }
                     $sourceCodec = strtoupper($codec);
@@ -741,6 +754,12 @@ private array $dtmfFiredGuard = [];
                     $sourceFrequency = null;
 
 
+                    $endpointSample = null;
+                    if ($this->endpointMetricsEnabled) {
+                        $sourceFrequency = $this->resolveRxFrequencyForMember($pt, $sourceMember);
+                        $endpointSample = $this->recordEndpointRx($idFrom, (string)($sourceMember['leg'] ?? ''),
+                            $packetLength, $currentTime, $rtpc, $sourceFrequency, $sourceCodec === 'TELEPHONE-EVENT');
+                    }
                     if ($this->audioMetricsEnabled) {
                         // Contagem, bytes e chegada cobrem somente RTP válido e mapeado; RTCP fica separado.
                         $this->audioMetrics['total_packets']++;
@@ -753,7 +772,17 @@ private array $dtmfFiredGuard = [];
                         // Contagem por codec, perda estimada e jitter (RFC 3550).
                         $this->audioMetrics['codecs'][$codec] = ($this->audioMetrics['codecs'][$codec] ?? 0) + 1;
 
-                        $freqStat = $sourceFrequency = $this->resolveRxFrequencyForMember($pt, $sourceMember);
+                        $freqStat = $sourceFrequency ??= $this->resolveRxFrequencyForMember($pt, $sourceMember);
+                        if ($this->endpointMetricsEnabled) {
+                            // Reuse the per-endpoint estimator; never mix SSRCs from different peers.
+                            if ($endpointSample !== null) {
+                                [$gap, $jitter] = $endpointSample;
+                                $this->audioMetrics['lost_packets'] += $gap;
+                                $this->audioMetrics['max_seq_gap'] = max($this->audioMetrics['max_seq_gap'], $gap);
+                                $this->audioMetrics['jitter'] = $jitter;
+                                $this->metricJitterFrequency = $freqStat;
+                            }
+                        } else {
                         $arrivalTs = $currentTime * $freqStat;
                         $statsSsrc = $rtpc->ssrc;
                         if (isset($this->rtpStats[$statsSsrc])) {
@@ -800,6 +829,7 @@ private array $dtmfFiredGuard = [];
                             $this->audioMetrics['jitter'] = 0.0;
                         }
                         $this->metricJitterFrequency = $freqStat;
+                        }
                     }
 
 
@@ -903,7 +933,7 @@ private array $dtmfFiredGuard = [];
                             && $this->members[$targetId]['relayPcmBuffer']->length() === 0
                             && !isset($this->relayPacerRunning[$targetId])) {
                             $packet = $targetChannel->buildAudioPacket($rtpc->payloadRaw);
-                            if ($this->socket->sendto((string)$this->members[$targetId]['address'], (int)$this->members[$targetId]['port'], $packet)) {
+                            if (($this->endpointMetricsEnabled ? $this->sendEndpointPacket($targetId, (string)$this->members[$targetId]['address'], (int)$this->members[$targetId]['port'], $packet) : $this->socket->sendto((string)$this->members[$targetId]['address'], (int)$this->members[$targetId]['port'], $packet))) {
                                 $this->relayMetrics[$targetId]['packets_sent']++;
                                 if ($this->audioMetricsEnabled) $this->recordRelayInterval($targetId, hrtime(true), $this->members[$targetId]['rtpChannel']->packetTimeMs);
                             }
@@ -1147,7 +1177,7 @@ private array $dtmfFiredGuard = [];
             $timestamp = (int)$channel->timestamp;
         }
         $packet = $channel->buildAudioPacket($payload);
-        $this->socket->sendto((string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet);
+        ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($id, (string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet) : $this->socket->sendto((string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet));
 
         if (!$withMetadata) {
             return null;
@@ -1482,6 +1512,7 @@ private array $dtmfFiredGuard = [];
         $this->members[$id] = $peer;
         unset($this->memberPcmFormats[$id]);
         $this->initializeRelayMetrics($id, $peer['rtpChannel']);
+        if ($this->endpointMetricsEnabled) $this->ensureEndpointMetrics($id, (string)($peer['leg'] ?? ''));
         if (in_array((string)($peer['leg'] ?? ''), ['a', 'b'], true)) {
             $this->legMemberIds[(string)$peer['leg']] = $id;
         }
@@ -1633,7 +1664,7 @@ private array $dtmfFiredGuard = [];
         while ($nextDuration <= $duration) {
             $payload = pack('CCn', $event, $volume & 0x3F, $nextDuration);
             $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], false, $nextDuration);
-            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
+            ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($targetId, (string)$member['address'], (int)$member['port'], $packet) : $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet));
             $state['emitted'] = true;
             $state['lastProgressDuration'] = $nextDuration;
             $nextDuration += $durationStep;
@@ -1644,7 +1675,7 @@ private array $dtmfFiredGuard = [];
             // avançam novamente a timeline do destino.
             $payload = pack('CCn', $event, 0x80 | ($volume & 0x3F), $duration);
             $packet = $channel->buildRelayedDtmfPacket($payload, !$state['emitted'], true, $duration);
-            $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet);
+            ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($targetId, (string)$member['address'], (int)$member['port'], $packet) : $this->socket->sendto((string)$member['address'], (int)$member['port'], $packet));
             $state['emitted'] = true;
             if (!$state['endForwarded'] && $duration > $state['lastProgressDuration']) {
                 $residualDuration = $duration - $state['lastProgressDuration'];
@@ -1966,6 +1997,191 @@ private array $dtmfFiredGuard = [];
         $this->rtpStats = [];
     }
 
+    /** Optional bounded transport diagnostics; enable before start. */
+    public function setEndpointMetricsEnabled(bool $enabled): void
+    {
+        if ($this->endpointMetricsEnabled === $enabled) return;
+        $this->endpointMetricsEnabled = $enabled;
+        $this->endpointMetrics = $this->endpointRejected = [];
+        $this->endpointOverflow = $this->endpointStreamOverflow = $this->endpointRejectedOverflow = 0;
+        $this->rtpStats = [];
+        if ($enabled) {
+            foreach ($this->members as $id => $member) {
+                $this->ensureEndpointMetrics($id, (string)($member['leg'] ?? ''));
+            }
+        }
+    }
+
+    private static function emptyEndpointDirection(): array
+    {
+        return ['packets' => 0, 'bytes' => 0, 'first_at' => null, 'last_at' => null,
+            'interval_samples' => 0, 'interval_sum_ms' => 0.0, 'min_interval_ms' => null,
+            'max_interval_ms' => null, 'over_40ms' => 0, 'over_100ms' => 0, 'over_500ms' => 0];
+    }
+
+    private function ensureEndpointMetrics(string $id, string $leg): bool
+    {
+        if (isset($this->endpointMetrics[$id])) {
+            if ($leg !== '' && $this->endpointMetrics[$id]['leg'] === '') $this->endpointMetrics[$id]['leg'] = $leg;
+            return true;
+        }
+        if (count($this->endpointMetrics) >= self::ENDPOINT_METRICS_LIMIT) return false;
+        $this->endpointMetrics[$id] = [
+            'leg' => $leg,
+            'rx' => self::emptyEndpointDirection() + ['lost_packets' => 0, 'max_seq_gap' => 0,
+                'duplicate_last_sequence' => 0, 'out_of_order' => 0, 'sequence_discontinuities' => 0,
+                'dtmf_packets' => 0, 'last_ssrc' => null, 'jitter_ms' => null, 'jitter_max_ms' => null,
+                'jitter_sum_ms' => 0.0, 'jitter_samples' => 0],
+            'tx' => self::emptyEndpointDirection() + ['send_errors' => 0],
+            'streams' => [],
+        ];
+        return true;
+    }
+
+    private static function countEndpointPacket(array &$m, int $bytes, float $at): void
+    {
+        if ($m['last_at'] !== null) {
+            $ms = max(0.0, ($at - $m['last_at']) * 1000);
+            $m['interval_samples']++;
+            $m['interval_sum_ms'] += $ms;
+            $m['min_interval_ms'] = $m['min_interval_ms'] === null ? $ms : min($m['min_interval_ms'], $ms);
+            $m['max_interval_ms'] = max($m['max_interval_ms'] ?? 0.0, $ms);
+            if ($ms > 40) $m['over_40ms']++;
+            if ($ms > 100) $m['over_100ms']++;
+            if ($ms > 500) $m['over_500ms']++;
+        } else {
+            $m['first_at'] = $at;
+        }
+        $m['last_at'] = $at;
+        $m['packets']++;
+        $m['bytes'] += $bytes;
+    }
+
+    private function countEndpointRejected(string $id, string $reason): void
+    {
+        if (!isset($this->endpointRejected[$id])) {
+            if (count($this->endpointRejected) >= self::ENDPOINT_METRICS_LIMIT) {
+                $this->endpointRejectedOverflow++;
+                return;
+            }
+            $this->endpointRejected[$id] = [];
+        }
+        $this->endpointRejected[$id][$reason] = ($this->endpointRejected[$id][$reason] ?? 0) + 1;
+    }
+
+    /** @return array{int,float}|null Estimated gap and jitter in RTP clock units. */
+    private function recordEndpointRx(string $id, string $leg, int $bytes, float $at, rtpc $packet, int $frequency, bool $dtmf): ?array
+    {
+        if (!$this->ensureEndpointMetrics($id, $leg)) {
+            $this->endpointOverflow++;
+            return null;
+        }
+        $entry = &$this->endpointMetrics[$id];
+        $rx = &$entry['rx'];
+        self::countEndpointPacket($rx, $bytes, $at);
+        if ($dtmf) $rx['dtmf_packets']++;
+        $ssrc = (int)$packet->ssrc;
+        $rx['last_ssrc'] = $ssrc;
+        if (!isset($entry['streams'][$ssrc])) {
+            if (count($entry['streams']) >= self::ENDPOINT_STREAM_LIMIT) {
+                $this->endpointStreamOverflow++;
+                return null;
+            }
+            $entry['streams'][$ssrc] = ['sequence' => (int)$packet->sequence,
+                'timestamp' => (int)$packet->timestamp, 'at' => $at, 'frequency' => $frequency, 'jitter' => 0.0];
+            return [0, 0.0];
+        }
+        $stream = &$entry['streams'][$ssrc];
+        $delta = ((int)$packet->sequence - $stream['sequence']) & 0xffff;
+        if ($delta === 0) {
+            $rx['duplicate_last_sequence']++;
+            return [0, (float)$stream['jitter']];
+        }
+        if ($delta >= 0x8000) {
+            $rx['out_of_order']++;
+            return [0, (float)$stream['jitter']];
+        }
+        $gap = $delta - 1;
+        if ($gap >= 1000) {
+            $rx['sequence_discontinuities']++;
+            $gap = 0;
+            $stream['jitter'] = 0.0;
+        } elseif ($frequency > 0 && $frequency === $stream['frequency']) {
+            $tsDelta = ((int)$packet->timestamp - $stream['timestamp']) & 0xffffffff;
+            if ($tsDelta < 0x80000000) {
+                $d = abs(($at - $stream['at']) * $frequency - $tsDelta);
+                $stream['jitter'] += ($d - $stream['jitter']) / 16;
+            } else {
+                $stream['jitter'] = 0.0;
+            }
+        } else {
+            $stream['jitter'] = 0.0;
+        }
+        $stream['sequence'] = (int)$packet->sequence;
+        $stream['timestamp'] = (int)$packet->timestamp;
+        $stream['at'] = $at;
+        $stream['frequency'] = $frequency;
+        $rx['lost_packets'] += $gap;
+        $rx['max_seq_gap'] = max($rx['max_seq_gap'], $gap);
+        if ($frequency > 0) {
+            $ms = $stream['jitter'] * 1000 / $frequency;
+            $rx['jitter_ms'] = $ms;
+            $rx['jitter_max_ms'] = max($rx['jitter_max_ms'] ?? 0.0, $ms);
+            $rx['jitter_sum_ms'] += $ms;
+            $rx['jitter_samples']++;
+        }
+        return [$gap, (float)$stream['jitter']];
+    }
+
+    private function sendEndpointPacket(string $id, string $ip, int $port, string $packet): mixed
+    {
+        $leg = (string)($this->members[$id]['leg'] ?? '');
+        // Capture the destination before sendto can yield; preserve its return and exception.
+        $tracked = $this->ensureEndpointMetrics($id, $leg);
+        try {
+            $result = $this->socket->sendto($ip, $port, $packet);
+        } catch (Throwable $e) {
+            if ($tracked) $this->endpointMetrics[$id]['tx']['send_errors']++;
+            else $this->endpointOverflow++;
+            throw $e;
+        }
+        if (!$tracked) {
+            $this->endpointOverflow++;
+        } elseif ($result) {
+            self::countEndpointPacket($this->endpointMetrics[$id]['tx'], strlen($packet), microtime(true));
+        } else {
+            $this->endpointMetrics[$id]['tx']['send_errors']++;
+        }
+        return $result;
+    }
+
+    /** Read only on demand/close, no per-packet serialization. */
+    public function getEndpointMetrics(): array
+    {
+        $endpoints = $this->endpointMetrics;
+        foreach ($endpoints as &$entry) {
+            $entry['ssrc_count'] = count($entry['streams']);
+            unset($entry['streams']);
+            foreach (['rx', 'tx'] as $direction) {
+                $m = &$entry[$direction];
+                $m['avg_interval_ms'] = $m['interval_samples'] ? round($m['interval_sum_ms'] / $m['interval_samples'], 3) : null;
+                unset($m['interval_sum_ms']);
+                foreach (['min_interval_ms', 'max_interval_ms'] as $key) {
+                    if ($m[$key] !== null) $m[$key] = round($m[$key], 3);
+                }
+                unset($m);
+            }
+            $rx = &$entry['rx'];
+            $rx['jitter_avg_ms'] = $rx['jitter_samples'] ? round($rx['jitter_sum_ms'] / $rx['jitter_samples'], 3) : null;
+            unset($rx['jitter_sum_ms']);
+            unset($rx);
+        }
+        unset($entry);
+        return ['enabled' => $this->endpointMetricsEnabled, 'endpoints' => $endpoints,
+            'rejected_endpoints' => $this->endpointRejected, 'overflow_packets' => $this->endpointOverflow,
+            'overflow_stream_packets' => $this->endpointStreamOverflow, 'overflow_rejected_packets' => $this->endpointRejectedOverflow];
+    }
+
     public function getAudioMetrics(): array
     {
         $metrics = $this->audioMetrics;
@@ -2077,7 +2293,7 @@ private array $dtmfFiredGuard = [];
                     $payload = pack('CCn', $event, $volume & 0x3F, $duration);
 
                     $packet = $rtpChannel->buildDtmfForwardPacket($payload, $eventTs, $isFirst);
-                    $this->socket->sendto($ip, $port, $packet);
+                    ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($key, $ip, $port, $packet) : $this->socket->sendto($ip, $port, $packet));
 
                     // Dorme entre os pacotes, exceto depois do último "progresso"
                     if (!$isLast) {
@@ -2094,7 +2310,7 @@ private array $dtmfFiredGuard = [];
                     }
 
                     $packet = $rtpChannel->buildDtmfForwardPacket($payloadEnd, $eventTs, false);
-                    $this->socket->sendto($ip, $port, $packet);
+                    ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($key, $ip, $port, $packet) : $this->socket->sendto($ip, $port, $packet));
 
                     if ($r < $endRetransmits - 1) {
                         Coroutine::sleep($ptimeMs / 1000);
@@ -2293,6 +2509,7 @@ private array $dtmfFiredGuard = [];
             unset($this->relayMetrics[$currentId]);
         }
         $this->legMemberIds[$leg] = $newId;
+        if ($this->endpointMetricsEnabled) $this->ensureEndpointMetrics($newId, $leg);
         foreach ($this->rtpChanMemberIds as $ssrc => $memberId) {
             if ($memberId === $currentId) {
                 $this->rtpChanMemberIds[$ssrc] = $newId;
