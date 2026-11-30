@@ -1088,7 +1088,12 @@ private array $dtmfFiredGuard = [];
      *
      * @return list<array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}>
      */
-    private function queuePcmForMember(string $id, string $pcm, bool $withMetadata = true): array
+    private function queuePcmForMember(
+        string $id,
+        string $pcm,
+        bool $withMetadata = true,
+        ?Closure $pacedSend = null,
+    ): array
     {
         if (!isset($this->members[$id]) || !is_array($this->members[$id])) {
             throw new RuntimeException('playback_rtp_channel_not_found');
@@ -1110,7 +1115,7 @@ private array $dtmfFiredGuard = [];
         $this->members[$id]['pcmAccumulator'] .= $pcm;
 
         $sent = [];
-        while (($availableBytes = strlen($this->members[$id]['pcmAccumulator'])) >= $frameBytes) {
+        while (($availableBytes = strlen((string)($this->members[$id]['pcmAccumulator'] ?? ''))) >= $frameBytes) {
             if ($availableBytes === $frameBytes) {
                 $frame = $this->members[$id]['pcmAccumulator'];
                 $this->members[$id]['pcmAccumulator'] = '';
@@ -1120,9 +1125,14 @@ private array $dtmfFiredGuard = [];
             }
 
             // Publish consumption before sendto(), which can yield or throw.
-            $metadata = $this->sendPcmFrameForMember($id, $channel, $frame, $withMetadata);
-            if ($withMetadata) {
+            $metadata = $this->sendPcmFrameForMember($id, $channel, $frame, $withMetadata, $pacedSend);
+            if ($withMetadata && $metadata !== null) {
                 $sent[] = $metadata;
+            }
+            if ($pacedSend !== null && ($metadata === null || !isset($this->members[$id]))) {
+                // Cancellation and rebind may occur during the wait. Any residual
+                // already follows the member if it moved to a new endpoint.
+                break;
             }
         }
 
@@ -1165,11 +1175,21 @@ private array $dtmfFiredGuard = [];
     /**
      * @return array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}|null
      */
-    private function sendPcmFrameForMember(string $id, rtpChannel $channel, string $frame, bool $withMetadata = true): ?array
+    private function sendPcmFrameForMember(
+        string $id,
+        rtpChannel $channel,
+        string $frame,
+        bool $withMetadata = true,
+        ?Closure $pacedSend = null,
+    ): ?array
     {
         $payload = $this->encodePcmFrameForMember($id, $frame);
         if ($payload === '') {
             throw new RuntimeException('playback_encode_failed');
+        }
+
+        if ($pacedSend !== null) {
+            return $this->sendPacedPcmFrame($id, $channel->packetTimeMs, $frame, $payload, $pacedSend);
         }
 
         if ($withMetadata) {
@@ -1190,6 +1210,148 @@ private array $dtmfFiredGuard = [];
             'timestamp' => $timestamp,
             'ssrc' => (int)$channel->ssrc,
         ];
+    }
+
+    private function sendPacedPcmFrame(string $id, int $packetTime, string $pcm, string $payload, Closure $send): ?array
+    {
+        $member = $this->members[$id];
+        $leg = (string)$member['leg'];
+        $codec = (string)$member['codec'];
+        $pcmFormat = $this->pcmFormatForMember($id);
+        return $this->sendPacedMemberPacket(
+            $leg,
+            $packetTime,
+            $send,
+            function (string $currentId) use ($codec, $pcmFormat, $pcm, $payload): string {
+                if ($this->pcmFormatForMember($currentId) !== $pcmFormat) {
+                    throw new RuntimeException('playback_rtp_format_changed');
+                }
+                return $this->members[$currentId]['codec'] === $codec
+                    ? $payload
+                    : $this->encodePcmFrameForMember($currentId, $pcm);
+            },
+        );
+    }
+
+    /**
+     * Wait before running the native converter or stateful encoder so a
+     * replacement cannot inherit samples consumed by a cancelled playback.
+     */
+    private function queuePacedStatefulPcm(
+        string $leg,
+        int $packetTime,
+        string $pcm,
+        int $sourceFrequency,
+        int $sourceChannels,
+        Closure $send,
+    ): array {
+        $inputPending = true;
+        $hasCompleteFrame = false;
+        $getPayload = function (string $id, rtpChannel $channel) use (
+            $leg, $pcm, $sourceFrequency, $sourceChannels, &$inputPending, &$hasCompleteFrame,
+        ): ?string {
+            $member = &$this->members[$id];
+            $format = $this->pcmFormatForMember($id);
+            $frameBytes = $channel->samplesPerPacket * $format['channels'] * 2;
+            if ($frameBytes <= 0) {
+                throw new RuntimeException('playback_frame_size_invalid');
+            }
+            if ($inputPending) {
+                $converted = $this->convertPcmForMember($id, $pcm, $sourceFrequency, $sourceChannels, $leg, true);
+                $member['ptime'] = $channel->packetTimeMs;
+                $member['samplesPerPacket'] = $channel->samplesPerPacket;
+                $member['pcmAccumulator'] = (string)($member['pcmAccumulator'] ?? '') . $converted;
+                $inputPending = false;
+            }
+
+            $buffer = (string)($member['pcmAccumulator'] ?? '');
+            $availableBytes = strlen($buffer);
+            $hasCompleteFrame = $availableBytes >= 2 * $frameBytes;
+            if ($availableBytes < $frameBytes) {
+                return null;
+            }
+            $member['pcmAccumulator'] = substr($buffer, $frameBytes);
+            return $this->encodePcmFrameForMember($id, substr($buffer, 0, $frameBytes));
+        };
+
+        $sent = [];
+        do {
+            $metadata = $this->sendPacedMemberPacket($leg, $packetTime, $send, $getPayload);
+            if ($metadata === null) {
+                break;
+            }
+            $sent[] = $metadata;
+        } while ($hasCompleteFrame);
+        return $sent;
+    }
+
+    /**
+     * Resolve the transport and shared RTP state after the sender's wait.
+     * A null payload means conversion buffered an incomplete frame.
+     *
+     * @param Closure(string, rtpChannel): ?string $getPayload
+     */
+    private function sendPacedMemberPacket(string $leg, int $packetTime, Closure $send, Closure $getPayload): ?array
+    {
+        $metadata = null;
+        $tracked = false;
+        $currentId = null;
+        $packetBytes = 0;
+
+        $buildDatagram = function () use (
+            $leg, $packetTime, $getPayload, &$metadata, &$tracked, &$currentId, &$packetBytes,
+        ): ?array {
+            $currentId = $this->readyMemberIdForLeg($leg);
+            $member = $currentId === null ? null : $this->members[$currentId];
+            $channel = $member['rtpChannel'] ?? null;
+            if (!$channel instanceof rtpChannel || $channel->packetTimeMs !== $packetTime) {
+                throw new RuntimeException('playback_rtp_format_changed');
+            }
+            $payload = $getPayload($currentId, $channel);
+            if ($payload === null) {
+                return null;
+            }
+            if ($payload === '') {
+                throw new RuntimeException('playback_encode_failed');
+            }
+
+            $metadata = [
+                'codec' => strtoupper((string)$member['codec']),
+                'payload_type' => $channel->payloadType,
+                'frequency' => $channel->sampleRate,
+                'sequence' => $channel->sequenceNumber,
+                'timestamp' => $channel->timestamp,
+                'ssrc' => $channel->ssrc,
+            ];
+            $packet = $channel->buildAudioPacket($payload);
+            $packetBytes = strlen($packet);
+            if ($this->endpointMetricsEnabled) {
+                $tracked = $this->ensureEndpointMetrics($currentId, $leg);
+            }
+            return [(string)$member['address'], (int)$member['port'], $packet];
+        };
+
+        try {
+            $sent = $send($packetTime, $buildDatagram);
+        } catch (Throwable $e) {
+            if ($packetBytes > 0 && $this->endpointMetricsEnabled) {
+                $this->recordEndpointSend($currentId, $tracked, $packetBytes, false);
+            }
+            throw $e;
+        }
+        if ($sent === null) {
+            return null;
+        }
+        if ($currentId === null || $metadata === null) {
+            throw new RuntimeException('playback_rtp_datagram_not_built');
+        }
+        if ($this->endpointMetricsEnabled) {
+            $this->recordEndpointSend($currentId, $tracked, $packetBytes, $sent);
+        }
+        if ($sent === false) {
+            throw new RuntimeException('playback_rtp_send_failed');
+        }
+        return $metadata;
     }
 
     private function encodePcmFrameForMember(string $id, string $pcmFrame): string
@@ -2150,18 +2312,28 @@ private array $dtmfFiredGuard = [];
         try {
             $result = $this->socket->sendto($ip, $port, $packet);
         } catch (Throwable $e) {
-            if ($tracked) $this->endpointMetrics[$id]['tx']['send_errors']++;
-            else $this->endpointOverflow++;
+            $this->recordEndpointSend($id, $tracked, strlen($packet), false);
             throw $e;
+        }
+        $this->recordEndpointSend($id, $tracked, strlen($packet), $result);
+        return $result;
+    }
+
+    private function recordEndpointSend(string $id, bool $tracked, int $bytes, int|false $result): void
+    {
+        if (!$this->endpointMetricsEnabled) {
+            return;
         }
         if (!$tracked) {
             $this->endpointOverflow++;
+        } elseif (!isset($this->endpointMetrics[$id])) {
+            // Metrics can be reset while the native socket yields.
+            return;
         } elseif ($result) {
-            self::countEndpointPacket($this->endpointMetrics[$id]['tx'], strlen($packet), microtime(true));
+            self::countEndpointPacket($this->endpointMetrics[$id]['tx'], $bytes, microtime(true));
         } else {
             $this->endpointMetrics[$id]['tx']['send_errors']++;
         }
-        return $result;
     }
 
     /** Read only on demand/close, no per-packet serialization. */
@@ -2372,6 +2544,34 @@ private array $dtmfFiredGuard = [];
     /** @return list<array<string,int|string>>|null Null means the leg is unavailable; [] means accepted and buffered. */
     public function pushPcmToLeg(string $leg, string $pcm, int $sourceFrequency, int $sourceChannels = 1): ?array
     {
+        return $this->injectPcmToLeg($leg, $pcm, $sourceFrequency, $sourceChannels);
+    }
+
+    /**
+     * Encode before the sender waits, and build each RTP datagram when it is
+     * admissible. The sender returns null on cancellation.
+     *
+     * @param Closure(int, Closure(): (?array{string,int,string})): (int|false|null) $send
+     * @return array{codec:string,payload_type:int,frequency:int,sequence:int,timestamp:int,ssrc:int}|null
+     */
+    public function sendPacedPcmToLeg(
+        string $leg,
+        string $pcm,
+        int $sourceFrequency,
+        int $sourceChannels,
+        Closure $send,
+    ): ?array {
+        $sent = $this->injectPcmToLeg($leg, $pcm, $sourceFrequency, $sourceChannels, $send);
+        return $sent === null || $sent === [] ? null : $sent[array_key_last($sent)];
+    }
+
+    private function injectPcmToLeg(
+        string $leg,
+        string $pcm,
+        int $sourceFrequency,
+        int $sourceChannels,
+        ?Closure $pacedSend = null,
+    ): ?array {
         $leg = strtolower(trim($leg));
         if (!$this->active || !in_array($leg, ['a', 'b'], true) || $sourceFrequency <= 0
             || !in_array($sourceChannels, [1, 2], true)) {
@@ -2379,8 +2579,19 @@ private array $dtmfFiredGuard = [];
         }
         $id = $this->readyMemberIdForLeg($leg);
         if ($id === null) return null;
+        if ($pacedSend !== null) {
+            $member = $this->members[$id];
+            $format = $this->pcmFormatForMember($id);
+            $canPreparePayload = in_array(strtoupper((string)$member['codec']), ['PCMA', 'PCMU', 'L16', 'PCM'], true)
+                && $sourceFrequency === $format['frequency'] && $sourceChannels === $format['channels'];
+            if (!$canPreparePayload) {
+                return $this->queuePacedStatefulPcm(
+                    $leg, $member['rtpChannel']->packetTimeMs, $pcm, $sourceFrequency, $sourceChannels, $pacedSend,
+                );
+            }
+        }
         $converted = $this->convertPcmForMember($id, $pcm, $sourceFrequency, $sourceChannels, $leg, true);
-        return $this->queuePcmForMember($id, $converted);
+        return $this->queuePcmForMember($id, $converted, pacedSend: $pacedSend);
     }
 
     private function readyMemberIdForLeg(string $leg): ?string
