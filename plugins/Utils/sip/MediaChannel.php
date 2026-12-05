@@ -145,6 +145,7 @@ class MediaChannel
     private int $packetTimeMs = self::DEFAULT_PACKET_TIME_MS;
     private bool $receiveOnlyMode = false;
     private bool $receiveCallbackEnabled = true;
+    private ?Closure $injectedRtpObserver = null;
     private int $lastReceivedAudioAt = 0;
     private mixed $unknownEndpointCallable = null;
     private ?EarlyMediaAcousticTap $earlyMediaAcousticTap = null;
@@ -322,6 +323,13 @@ private array $dtmfFiredGuard = [];
         $this->onReceiveCallable = $callback;
     }
 
+    /** Observe successfully sent unpaced PCM injection, not forwarded peer RTP.
+     * The observer must not block or perform network I/O. */
+    public function setInjectedRtpObserver(?Closure $observer): void
+    {
+        $this->injectedRtpObserver = $observer;
+    }
+
     /** Opt-in admission: bind a trusted endpoint synchronously, or its packet is dropped. */
     public function onUnknownEndpoint(callable $callback): void
     {
@@ -374,6 +382,7 @@ private array $dtmfFiredGuard = [];
         // explicitly so MediaChannel -> callback -> RtpSession -> socket does
         // not retain closed kernel FDs until an eventual cyclic-GC pass.
         $this->onReceiveCallable = null;
+        $this->injectedRtpObserver = null;
         $this->unknownEndpointCallable = null;
         $this->onDtmfCallable = null;
         $this->onVadChangeCallable = null;
@@ -1197,7 +1206,21 @@ private array $dtmfFiredGuard = [];
             $timestamp = (int)$channel->timestamp;
         }
         $packet = $channel->buildAudioPacket($payload);
-        ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($id, (string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet) : $this->socket->sendto((string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet));
+        $observer = $withMetadata ? $this->injectedRtpObserver : null;
+        if ($observer !== null) {
+            $leg = (string)($this->members[$id]['leg'] ?? '');
+            $codec = strtoupper((string)($this->members[$id]['codec'] ?? ''));
+            $frequency = (int)$channel->sampleRate;
+        }
+        $sentBytes = ($this->endpointMetricsEnabled ? $this->sendEndpointPacket($id, (string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet) : $this->socket->sendto((string)$this->members[$id]['address'], (int)$this->members[$id]['port'], $packet));
+        if ($observer !== null && $sentBytes === strlen($packet)
+            && $observer === $this->injectedRtpObserver) {
+            try {
+                $observer($packet, $leg, $codec, $frequency);
+            } catch (Throwable) {
+                // Monitoring must never interrupt media playback.
+            }
+        }
 
         if (!$withMetadata) {
             return null;
