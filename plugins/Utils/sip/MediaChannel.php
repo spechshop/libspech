@@ -1473,7 +1473,12 @@ private array $dtmfFiredGuard = [];
             return $this->cacheKeys[$ipPort];
         }
         if (!cache::get('local_ip')) {
-            cache::set('local_ip', network::getLocalIpv6());
+            try {
+                $localIp = network::getLocalIpv6();
+            } catch (\RuntimeException) {
+                $localIp = network::getLocalIpv4();
+            }
+            cache::set('local_ip', $localIp);
         }
 
 
