@@ -840,6 +840,10 @@ class trunkController
             }
 
             $method = $receive["method"];
+            if ($this->byeSent && is_numeric($method) && $this->getCSeqMethod($receive) === 'BYE') {
+                // Responses from another transaction cannot end our pending BYE.
+                continue;
+            }
 
             // ── Incoming requests ─────────────────────────────────────────────
 
@@ -865,11 +869,11 @@ class trunkController
                 $this->receiveBye = true;
                 $this->callActive = false;
                 $this->pendingBye = null;
+                $this->saveGlobalInfo('lastPeer', $peer);
+                $this->sendOkForRequest($receive, $peer);
                 if (isset($this->mediaChannel) && $this->mediaChannel instanceof MediaChannel) {
                     $this->mediaChannel->close();
                 }
-                $this->saveGlobalInfo('lastPeer', $peer);
-                $this->sendOkForRequest($receive, $peer);
                 if (is_callable($this->onHangupCallback)) {
                     go($this->onHangupCallback, $this);
                 }
@@ -926,7 +930,10 @@ class trunkController
                 }
 
                 if ($cseqMethod === 'BYE') {
-                    continue;
+                    // Compatibility for callers that send modelBye() themselves.
+                    $this->receiveBye = true;
+                    $this->callActive = false;
+                    return true;
                 }
 
                 if ($cseqMethod === 'OPTIONS') {
@@ -1486,8 +1493,17 @@ class trunkController
                 $cseq = sip::letters($receive["headers"]["CSeq"][0] ?? '');
 
                 if ($cseq === 'BYE') {
-                    // Unmatched/duplicate BYE response, not a new hangup.
-                    continue;
+                    if ($this->byeSent) {
+                        // Unmatched/duplicate BYE response, not a new hangup.
+                        continue;
+                    }
+                    // Compatibility for callers that send modelBye() themselves.
+                    $this->receiveBye = true;
+                    $this->callActive = false;
+                    if (is_callable($this->onHangupCallback)) {
+                        go($this->onHangupCallback, $this, $receive, $peer);
+                    }
+                    return true;
                 }
 
                 if ($cseq === "INVITE") {
