@@ -8,30 +8,125 @@ use libspech\Sip\sip;
 
 class renderMessages
 {
+    /**
+     * Resolve the UAC dialog target and route set from the INVITE 2xx.
+     * Record-Route is reversed; loose and strict routing require different
+     * Request-URIs, but both send to the first route when one exists.
+     */
+    public static function dialogRouting(array $headers): array
+    {
+        $contact = self::dialogHeaderValues($headers['Contact'] ?? $headers['m'] ?? []);
+        if (count($contact) !== 1) {
+            throw new \InvalidArgumentException('INVITE 2xx must contain one Contact URI');
+        }
+
+        $target = self::dialogUri($contact[0]);
+        $routes = array_reverse(self::dialogHeaderValues($headers['Record-Route'] ?? []));
+        $requestUri = $target;
+        $nextHop = $target;
+
+        if ($routes !== []) {
+            $nextHop = self::dialogUri($routes[0]);
+            $params = sip::extractURI($nextHop)['peer']['extra'] ?? '';
+            if (!preg_match('/(?:^|;)lr(?:=([^;]*))?(?:;|$)/i', $params)) {
+                $requestUri = $nextHop;
+                array_shift($routes);
+                $routes[] = '<' . $target . '>';
+            }
+        }
+
+        $peer = sip::extractURI($nextHop)['peer'] ?? [];
+        if (empty($peer['host'])) {
+            throw new \InvalidArgumentException('Invalid SIP dialog next hop');
+        }
+
+        return [
+            'requestUri' => $requestUri,
+            'routes' => $routes,
+            'host' => $peer['host'],
+            'port' => (int)($peer['port'] ?? 5060),
+        ];
+    }
+
+    /** Split repeated or comma-separated SIP headers without breaking name-addrs. */
+    private static function dialogHeaderValues(array $headers): array
+    {
+        $values = [];
+        foreach ($headers as $header) {
+            $part = '';
+            $quoted = false;
+            $escaped = false;
+            $angle = false;
+            foreach (str_split($header) as $char) {
+                if ($escaped) {
+                    $escaped = false;
+                } elseif ($quoted && $char === '\\') {
+                    $escaped = true;
+                } elseif ($char === '"' && !$angle) {
+                    $quoted = !$quoted;
+                } elseif (!$quoted && $char === '<') {
+                    $angle = true;
+                } elseif (!$quoted && $char === '>') {
+                    $angle = false;
+                } elseif (!$quoted && !$angle && $char === ',') {
+                    if (trim($part) !== '') {
+                        $values[] = trim($part);
+                    }
+                    $part = '';
+                    continue;
+                }
+                $part .= $char;
+            }
+            if (trim($part) !== '') {
+                $values[] = trim($part);
+            }
+        }
+        return $values;
+    }
+
+    private static function dialogUri(string $header): string
+    {
+        $uri = preg_match('/<\s*([^<>]+)\s*>/', $header, $matches)
+            ? trim($matches[1])
+            : trim($header);
+
+        if (!preg_match('/^sip:[^\s<>]+$/i', $uri) || empty(sip::extractURI($uri)['peer']['host'])) {
+            throw new \InvalidArgumentException('Invalid or unsupported SIP dialog URI');
+        }
+        return $uri;
+    }
+
     public static function generateBye(array $headers200, ?string $localIp = null, ?int $localPort = null)
     {
         $localIp ??= network::getLocalIp();
-        $contactUri = [
-            'user' => 's',
-            'peer' => [
-                'host' => $localIp,
-                'port' => $localPort,
-            ]
+        $routing = self::dialogRouting($headers200);
+        $from = $headers200['From'][0] ?? $headers200['f'][0] ?? '';
+        $to = $headers200['To'][0] ?? $headers200['t'][0] ?? '';
+        $callId = $headers200['Call-ID'][0] ?? $headers200['i'][0] ?? '';
+        $cseq = $headers200['CSeq'][0] ?? '';
+        if ($from === '' || $to === '' || $callId === '' ||
+            !preg_match('/^(\d+)\s+INVITE$/i', trim($cseq), $matches)) {
+            throw new \InvalidArgumentException('Incomplete INVITE dialog headers for BYE');
+        }
+
+        $headers = [
+            'Via' => ['SIP/2.0/UDP ' . sip::formatHostPort($localIp, $localPort) .
+                ';branch=z9hG4bK' . bin2hex(random_bytes(12)) . ';rport'],
+            'Max-Forwards' => ['70'],
+            'From' => [$from],
+            'To' => [$to],
+            'Call-ID' => [$callId],
+            'CSeq' => [((int)$matches[1] + 1) . ' BYE'],
+            'Content-Length' => ['0'],
         ];
-        $headers200['Contact'][0] = sip::renderURI($contactUri);
-        $headers200['CSeq'][0] = intval($headers200['CSeq'][0]) + 1 . " BYE";
-        $headers200['Content-Length'][0] = "0";
-        if (!empty($headers200['Authorization'])) unset($headers200['Authorization']);
-        if (!empty($headers200['Proxy-Authorization'])) unset($headers200['Proxy-Authorization']);
+        if ($routing['routes'] !== []) {
+            $headers['Route'] = $routing['routes'];
+        }
+
         return [
-            "method" => "BYE",
-            "methodForParser" => "BYE " . sip::renderSipUri(
-                sip::extractUri($headers200['From'][0])['user'],
-                $localIp,
-                $localPort,
-                false
-            ) . " SIP/2.0",
-            "headers" => $headers200
+            'method' => 'BYE',
+            'methodForParser' => 'BYE ' . $routing['requestUri'] . ' SIP/2.0',
+            'headers' => $headers,
         ];
     }
 

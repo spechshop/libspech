@@ -206,6 +206,11 @@ class trunkController
     public bool $cancelOkReceived = false;
     public bool $inviteAcceptedAfterCancel = false;
     public bool $byeSent = false;
+    private bool $byeSending = false;
+    private ?array $pendingBye = null;
+    private const BYE_T1 = 0.5;
+    private const BYE_T2 = 4.0;
+    private const BYE_TIMEOUT = 32.0;
     public bool $answerCallbackInvoked = false;
     private int $packetTime = MediaChannel::DEFAULT_PACKET_TIME_MS;
     private int $configuredPacketTime = MediaChannel::DEFAULT_PACKET_TIME_MS;
@@ -775,7 +780,11 @@ class trunkController
                 return false;
             }
 
-            if (time() - $timeRing > $maxRings) {
+            if (!$this->servicePendingBye()) {
+                return false;
+            }
+
+            if (!$this->byeSent && time() - $timeRing > $maxRings) {
                 $this->error = true;
                 if (!$this->callActive && is_callable($this->onFailedCallback)) {
                     go($this->onFailedCallback, "Timeout após {$maxRings}s sem resposta");
@@ -788,7 +797,7 @@ class trunkController
             }
 
             /** @var ?array $peer */
-            $packet = $this->safeRecvfrom($peer, 10);
+            $packet = $this->safeRecvfrom($peer, $this->byeSent ? 0.25 : 1);
 
             // null = socket em uso por outra corrotina (ex.: unRegister concorrente) — pula iteração
             if ($packet === null || $packet === false || $packet === "") {
@@ -822,11 +831,19 @@ class trunkController
             $this->currentMethod = $receive["method"];
             $this->lastPacket = $receive;
 
+            if ($this->finishPendingBye($receive, $peer)) {
+                return !$this->error;
+            }
+
             if (array_key_exists('Record-Route', $receive["headers"])) {
                 $this->route = $receive["headers"]["Record-Route"][0];
             }
 
             $method = $receive["method"];
+            if ($this->byeSent && is_numeric($method) && $this->getCSeqMethod($receive) === 'BYE') {
+                // Responses from another transaction cannot end our pending BYE.
+                continue;
+            }
 
             // ── Incoming requests ─────────────────────────────────────────────
 
@@ -850,8 +867,13 @@ class trunkController
 
             if ($method === "BYE") {
                 $this->receiveBye = true;
+                $this->callActive = false;
+                $this->pendingBye = null;
                 $this->saveGlobalInfo('lastPeer', $peer);
                 $this->sendOkForRequest($receive, $peer);
+                if (isset($this->mediaChannel) && $this->mediaChannel instanceof MediaChannel) {
+                    $this->mediaChannel->close();
+                }
                 if (is_callable($this->onHangupCallback)) {
                     go($this->onHangupCallback, $this);
                 }
@@ -877,7 +899,7 @@ class trunkController
 
             // 487 Request Terminated — send ACK, fire onFailed
             if ($method === '487') {
-                $ackModel = $this->ackModel($receive["headers"]);
+                $ackModel = $this->ackModel($receive["headers"], false);
                 if (!empty($ackModel)) {
                     $this->sendSipTo($this->host, $this->port, $this->renderSip($ackModel));
                 }
@@ -908,6 +930,9 @@ class trunkController
                 }
 
                 if ($cseqMethod === 'BYE') {
+                    // Compatibility for callers that send modelBye() themselves.
+                    $this->receiveBye = true;
+                    $this->callActive = false;
                     return true;
                 }
 
@@ -919,9 +944,8 @@ class trunkController
                     // Always send ACK for 200 OK INVITE
                     $ackModel = $this->ackModel($receive["headers"]);
                     if (!empty($ackModel)) {
-                        $ifr = sip::extractURI($receive['headers']['Contact'][0])['peer'];
-                        $this->sendSipTo($this->host, $this->port, $this->renderSip($ackModel));
-                        $this->sendSipTo($ifr['host'], (int)$ifr['port'], $this->renderSip($ackModel));
+                        $routing = renderMessages::dialogRouting($receive['headers']);
+                        $this->sendSipTo($routing['host'], $routing['port'], $this->renderSip($ackModel));
                     }
 
                     // Update audio destination from SDP
@@ -940,8 +964,16 @@ class trunkController
                         try {
                             $this->bye();
                         } catch (\Throwable) {
+                            return false;
+                        }
+                        if ($this->byeSent) {
+                            continue;
                         }
                         return false;
+                    }
+
+                    if ($this->byeSent) {
+                        continue;
                     }
 
                     if (!array_key_exists('sdp', $receive)) {
@@ -1046,24 +1078,8 @@ class trunkController
                 return;
             }
 
-            $ackPacket = $this->renderSip($ackModel);
-
-            $ackHost = $this->host;
-            $ackPort = (int)($this->port ?? 5060);
-
-            if (!empty($responseHeaders['Contact'][0])) {
-                $contactUri = sip::extractURI($responseHeaders['Contact'][0]);
-
-                if (!empty($contactUri['peer']['host'])) {
-                    $ackHost = $contactUri['peer']['host'];
-                }
-
-                if (!empty($contactUri['peer']['port'])) {
-                    $ackPort = (int)$contactUri['peer']['port'];
-                }
-            }
-
-            $this->sendSipTo($ackHost, $ackPort, $ackPacket);
+            $routing = renderMessages::dialogRouting($responseHeaders);
+            $this->sendSipTo($routing['host'], $routing['port'], $this->renderSip($ackModel));
         };
 
         $this->sendSipTo(
@@ -1374,7 +1390,7 @@ class trunkController
             if ($this->closing || $this->receiveBye) {
                 return false;
             }
-            if ($this->byeSent) {
+            if (!$this->servicePendingBye()) {
                 return false;
             }
 
@@ -1390,7 +1406,7 @@ class trunkController
                 return false;
             }
 
-            $res = $this->safeRecvfrom($peer, 1);
+            $res = $this->safeRecvfrom($peer, $this->byeSent ? 0.25 : 1);
 
 
             if (!$res) {
@@ -1430,6 +1446,10 @@ class trunkController
 
             $this->lastPacket = $receive;
 
+            if ($this->finishPendingBye($receive, $peer)) {
+                return !$this->error;
+            }
+
             if (array_key_exists('Record-Route', $receive["headers"])) {
                 $this->route = $receive["headers"]["Record-Route"][0];
             }
@@ -1447,7 +1467,7 @@ class trunkController
             if ($receive["method"] === "NOTIFY" || $receive["method"] === "BYE") {
                 $this->callActive = false;
                 $this->receiveBye = true;
-                $this->unblockCoroutine();
+                $this->pendingBye = null;
 
                 if ($receive["method"] === "BYE") {
                     $modelOk = renderMessages::respond200OK($receive['headers'], '', $this->sipLocalIp);
@@ -1473,14 +1493,16 @@ class trunkController
                 $cseq = sip::letters($receive["headers"]["CSeq"][0] ?? '');
 
                 if ($cseq === 'BYE') {
+                    if ($this->byeSent) {
+                        // Unmatched/duplicate BYE response, not a new hangup.
+                        continue;
+                    }
+                    // Compatibility for callers that send modelBye() themselves.
                     $this->receiveBye = true;
                     $this->callActive = false;
-                    $this->unblockCoroutine();
-
                     if (is_callable($this->onHangupCallback)) {
-                        return go($this->onHangupCallback, $this, $receive, $peer);
+                        go($this->onHangupCallback, $this, $receive, $peer);
                     }
-
                     return true;
                 }
 
@@ -1490,8 +1512,10 @@ class trunkController
                      * Responde ACK de novo, mas somente uma vez por pacote recebido,
                      * e para o Contact correto.
                      */
-                    $this->callActive = true;
-                    $this->headers200 = $receive;
+                    if (!$this->byeSent) {
+                        $this->callActive = true;
+                        $this->headers200 = $receive;
+                    }
 
                     if (isset($receive["sdp"])) {
                         $this->storeRemoteSdp($receive['sdp']);
@@ -1900,7 +1924,7 @@ class trunkController
      *
      * @see SIGNALING_ARRAYS.md para documentação completa
      */
-    public function ackModel(array $headers): array
+    public function ackModel(array $headers, bool $confirmed = true): array
     {
         $ruleNeed = [
             "Contact",
@@ -1983,8 +2007,16 @@ class trunkController
             ],
         ];
 
-        if (array_key_exists("Record-Route", $headers) && !empty($headers["Record-Route"])) {
-            $base["headers"]["Route"] = $headers["Record-Route"];
+        if ($confirmed) {
+            $routing = renderMessages::dialogRouting($headers);
+            $base['methodForParser'] = 'ACK ' . $routing['requestUri'] . ' SIP/2.0';
+            $base['headers']['From'] = [$headers['From'][0]];
+            $base['headers']['To'] = [$headers['To'][0]];
+            if ($routing['routes'] !== []) {
+                $base['headers']['Route'] = $routing['routes'];
+            }
+        } elseif (!empty($headers['Record-Route'])) {
+            $base['headers']['Route'] = $headers['Record-Route'];
         }
 
         return $base;
@@ -2993,17 +3025,107 @@ class trunkController
 
     public function bye(): void
     {
-        if ($this->byeSent) return;
-        $this->byeSent = true;
-        if (empty($this->headers200)) {
+        if ($this->byeSent || $this->byeSending || $this->receiveBye || empty($this->headers200)) {
             return;
         }
-        $this->sendSipTo(
-            $this->host,
-            $this->port,
-            $this->renderSip(renderMessages::generateBye($this->headers200['headers'], $this->sipLocalIp, $this->socketPortListen))
-        );
-        $this->mediaChannel->close();
+
+        $this->byeSending = true;
+        try {
+            $headers = $this->headers200['headers'];
+            $routing = renderMessages::dialogRouting($headers);
+            $model = renderMessages::generateBye($headers, $this->sipLocalIp, $this->socketPortListen);
+            $packet = $this->renderSip($model);
+            $now = microtime(true);
+            $this->pendingBye = [
+                'host' => $routing['host'],
+                'port' => $routing['port'],
+                'packet' => $packet,
+                'cseq' => $model['headers']['CSeq'][0],
+                'branch' => preg_match('/(?:^|;)branch=([^;\s]+)/i', $model['headers']['Via'][0], $branch) ? $branch[1] : '',
+                'callId' => $model['headers']['Call-ID'][0],
+                'deadline' => $now + self::BYE_TIMEOUT,
+                'nextRetry' => $now + self::BYE_T1,
+                'interval' => self::BYE_T1,
+            ];
+
+            if ($this->sendSipTo($routing['host'], $routing['port'], $packet) === false) {
+                throw new \RuntimeException('Falha ao enviar BYE SIP');
+            }
+
+            $this->byeSent = true;
+            $this->callActive = false;
+            if (isset($this->mediaChannel) && $this->mediaChannel instanceof MediaChannel) {
+                $this->mediaChannel->close();
+            }
+        } finally {
+            $this->byeSending = false;
+            if (!$this->byeSent) {
+                $this->pendingBye = null;
+            }
+        }
+    }
+
+    /** Drive the non-INVITE UDP transaction from the existing SIP receive loop. */
+    private function servicePendingBye(): bool
+    {
+        if ($this->pendingBye === null || !$this->byeSent) {
+            return true;
+        }
+
+        $now = microtime(true);
+        if ($now >= $this->pendingBye['deadline']) {
+            $this->pendingBye = null;
+            $this->error = true;
+            $this->callActive = false;
+            if (is_callable($this->onFailedCallback)) {
+                go($this->onFailedCallback, 'Timeout aguardando resposta SIP ao BYE');
+            }
+            return false;
+        }
+
+        if ($now >= $this->pendingBye['nextRetry']) {
+            $transaction = $this->pendingBye;
+            $interval = min(self::BYE_T2, $transaction['interval'] * 2);
+            $this->pendingBye['interval'] = $interval;
+            $this->pendingBye['nextRetry'] = $now + $interval;
+            $this->sendSipTo($transaction['host'], $transaction['port'], $transaction['packet']);
+        }
+        return true;
+    }
+
+    /** True only for a final response belonging to the locally sent BYE. */
+    private function finishPendingBye(array $receive, mixed $peer): bool
+    {
+        if ($this->pendingBye === null || !is_numeric($receive['method'] ?? null)) {
+            return false;
+        }
+
+        $headers = $receive['headers'];
+        $code = (int)$receive['method'];
+        $cseq = preg_replace('/\s+/', ' ', strtoupper(trim($headers['CSeq'][0] ?? '')));
+        $callId = $headers['Call-ID'][0] ?? $headers['i'][0] ?? '';
+        $via = $headers['Via'][0] ?? $headers['v'][0] ?? '';
+        $branch = preg_match('/(?:^|;)branch=([^;\s]+)/i', $via, $matches) ? $matches[1] : '';
+        if ($code < 200 || $cseq !== $this->pendingBye['cseq'] || $callId !== $this->pendingBye['callId'] ||
+            $branch !== $this->pendingBye['branch']) {
+            return false;
+        }
+
+        $this->pendingBye = null;
+        $this->receiveBye = true;
+        $this->callActive = false;
+
+        // 481 also means that the remote dialog no longer exists.
+        if ($code >= 300 && $code !== 481) {
+            $this->error = true;
+            if (is_callable($this->onFailedCallback)) {
+                go($this->onFailedCallback, $receive['methodForParser'] ?? "SIP $code em resposta ao BYE");
+            }
+        }
+        if (is_callable($this->onHangupCallback)) {
+            go($this->onHangupCallback, $this, $receive, $peer);
+        }
+        return true;
     }
 
     public function modelBye(): array
