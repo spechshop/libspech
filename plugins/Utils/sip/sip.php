@@ -564,8 +564,11 @@ class sip
                 $solution['headers'][$needHeader] = [''];
             }
         }
-        $solution['headers']['From'][0] = self::renderURI(self::extractURI($solution['headers']['From'][0]));
-        $solution['headers']['To'][0] = self::renderURI(self::extractURI($solution['headers']['To'][0]));
+        // In-dialog ACK/BYE must preserve the exact dialog identity, including tags and URI parameters.
+        if (!in_array($solution['method'] ?? '', ['ACK', 'BYE'], true)) {
+            $solution['headers']['From'][0] = self::renderURI(self::extractURI($solution['headers']['From'][0]));
+            $solution['headers']['To'][0] = self::renderURI(self::extractURI($solution['headers']['To'][0]));
+        }
         if (!array_key_exists('headers', $solution)) $solution['headers'] = [];
         if (!array_key_exists('method', $solution)) $solution['method'] = '';
         if (!array_key_exists('methodForParser', $solution)) $solution['methodForParser'] = '';
